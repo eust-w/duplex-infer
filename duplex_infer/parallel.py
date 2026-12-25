@@ -175,6 +175,14 @@ def _join(cfg, rank: int, world: int, master: tuple[str, int], store=None) -> No
                             rank=rank, world_size=world, **where)
 
 
+def _leave() -> None:
+    """Collective: every rank has to take part."""
+    # Older torch (seen with 2.6) waits for gloo's threads to end without giving up the GIL, which such a
+    # thread needs to free the tensor it sent last. Let it have the GIL first.
+    time.sleep(0.05)
+    dist.destroy_process_group()
+
+
 def _accept(cfg, count: int, num_blocks: int) -> list[Link]:
     """Connections to the ranks on other machines, in order."""
     links = {}
@@ -267,7 +275,7 @@ def _worker(model_dir, cfg, num_blocks, rank, world, master, pipe) -> None:
             os._exit(0)  # rank 0 is gone; skip NCCL teardown, which would wait for it
         if message is None:
             main.graphs = None  # captured graphs hold on to the communicator
-            dist.destroy_process_group()
+            _leave()
             return
         if isinstance(message, dict):
             if "balance" in message:
@@ -398,7 +406,7 @@ class ParallelRunner:
         for pipe in self.pipes + self.links:
             pipe.send(None)
         self.local.graphs = None
-        dist.destroy_process_group()  # collective: every rank has to take part
+        _leave()
         for p in self.procs:
             p.join(10)
 
@@ -525,7 +533,7 @@ def _prefill_worker(model_dir: str, cfg, rank: int, gpu: int, link=None, num_blo
             except EOFError:
                 os._exit(0)  # the first machine is gone; skip NCCL teardown, which would wait for it
             if message is None:
-                dist.destroy_process_group()
+                _leave()
                 return
             (*inputs, blocks), op = [torch.from_numpy(x) for x in message[0]], message[1]
             blocks = upload(blocks.long(), device)
@@ -630,4 +638,4 @@ def close(runner, helpers) -> None:
             for link in helper.links:
                 link.send(None)
         runner.graphs = None
-        dist.destroy_process_group()
+        _leave()
