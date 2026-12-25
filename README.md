@@ -103,7 +103,7 @@ pip install -e '.[cuda,fast,voice]'
 duplex-infer /models/moshiko --max-sessions 32 --kv-memory-gb 50   # 每人满 4 分钟约占 1.5 GB；--look-back 60 只回看一分钟
 ```
 
-第一条消息是 `{"type": "session.create"}`，可带 `temperature`、`top_k`、`text_temperature`、`text_top_k`、`seed`。
+第一条消息是 `{"type": "session.create"}`，可带 `temperature`、`top_k`、`text_temperature`、`text_top_k`、`seed`（同一种子在并发数不同时，偶尔会因浮点舍入而得到不同结果）。
 此后双向都是二进制的 16 位单声道 24 kHz 声音，客户端发送的长度不限，静音也要发；服务端每 80 毫秒回一帧，
 说出文字时另发 `{"type": "text", "text", "frame"}`。满员时握手前就返回 503；5 分钟没有收到声音则断开。
 PersonaPlex 还可带 `voice`（权重自带的音色，或 `--voices 目录` 里录音的文件名）和 `instructions`（扮演谁）；Moshi 没有为此训练过。

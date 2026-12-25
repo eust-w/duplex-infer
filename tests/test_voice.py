@@ -83,7 +83,8 @@ def test_window_moves_and_memory_is_shared(folder):  # noqa: F811
 
 
 def test_seeds(folder):  # noqa: F811
-    e, x = engine(folder), samples(speech(12, 0))
+    # In float32, rounding depends on the size of the batch: about 1 in 50 seeds then picks another word.
+    e, x = engine(folder, dtype=torch.float64), samples(speech(12, 0))
     def one(seed, others):
         e.open("a", Voice(seed=seed))
         for i in range(others):
