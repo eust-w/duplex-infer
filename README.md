@@ -130,6 +130,9 @@ duplex-infer DeterministicTestBackend --device cpu        # 没有模型，只�
 ## 测试
 
 ```bash
-pip install -e '.[dev]' && pytest          # test_cuda.py 需要 GPU，其余在 CPU 上运行
+pip install -e '.[dev,voice]' && pip install --no-deps moshi   # moshi 限定的依赖版本偏旧，与 transformers 5 冲突，但实际可以一起用
+pytest                                     # test_cuda.py 需要 GPU，其余在 CPU 上运行
 ACCEL=NVIDIA-A800-SXM4-80GB:1 IMAGE=vllm/vllm-openai:v0.35.0 bench/run.sh my-job "bash bench/salty_job.sh"   # 在 Salty 上与 vLLM 同卡对比
 ```
+
+每个 PR 和推到 `main` 的提交都会在 GitHub Actions 上用支持的最旧和最新的 torch 跑 CPU 测试；GPU 测试需手动在 Salty 上运行。

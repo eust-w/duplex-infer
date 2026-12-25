@@ -228,9 +228,14 @@ def _meet(cfg, world: int):
         return None, _master(cfg)
     if world == 1 and not apart(cfg):
         return None, None
-    # Taken before anyone is told of it, so that no other program can have the port by then.
-    store = dist.TCPStore("127.0.0.1", 0, _total(cfg), True, wait_for_workers=False)
-    return store, ("127.0.0.1", store.port)
+    # Taken before anyone is told of it, so that no other program can have the port by then. TCPStore itself
+    # would listen on every address, where macOS hands out ports that a program has on this one: it gets the calls.
+    with socket.create_server(("127.0.0.1", 0), backlog=2048) as server:
+        port = server.getsockname()[1]
+        old = {"use_libuv": False} if torch.__version__ < (2, 16) else {}  # its libuv may not take a socket
+        store = dist.TCPStore("127.0.0.1", port, _total(cfg), True, wait_for_workers=False,
+                              master_listen_fd=server.detach(), **old)
+    return store, ("127.0.0.1", port)
 
 
 def _start_prefillers(model_dir, cfg, num_blocks, master) -> list:

@@ -21,7 +21,6 @@ import logging
 
 import torch
 import torch.distributed as dist
-from torch.cuda._utils import _get_gpu_runtime_library
 
 BLOCKS, CHUNK = 512, 4096  # the largest sum has BLOCKS * CHUNK numbers
 
@@ -148,7 +147,7 @@ class PushSum:
         """What a torch kernel does when called, which cannot pass a struct."""
         args = ctypes.c_void_p(x.data_ptr()), self.ranks, *map(ctypes.c_int, (n, each, self.rank, self.world))
         pointers = (ctypes.c_void_p * len(args))(*(ctypes.addressof(a) for a in args))
-        error = _get_gpu_runtime_library().cuLaunchKernel(
+        error = ctypes.CDLL("libcuda.so.1").cuLaunchKernel(
             self.kernel.func, -(-n // each), 1, 1, threads, 1, 1, 0, torch.cuda.current_stream()._as_parameter_, pointers, None)
         if error:
             raise RuntimeError(f"cuLaunchKernel: error {error}")
