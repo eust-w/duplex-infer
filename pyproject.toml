@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duplex-infer"
+version = "0.1.0"
+description = "Full-duplex LLM inference engine: input keeps flowing while output is generated"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "numpy", "safetensors", "tokenizers<1", "aiohttp"]
+
+[project.optional-dependencies]
+cuda = ["flashinfer-python", "triton"]
+fast = ["uvloop", "orjson"]
+structured = ["xgrammar"]
+dev = ["pytest", "transformers", "xgrammar"]
+
+[project.scripts]
+duplex-infer = "duplex_infer.server:main"
+
+[tool.setuptools]
+packages = ["duplex_infer"]

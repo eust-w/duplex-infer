@@ -1,2 +1,78 @@
 # duplex-infer
+
 DuplexInfer：面向全双工模型的推理框架，旨在让模型在同一会话中持续接收输入，同时实时生成并流式输出结果。
+
+- 用户说话时就预填充，说完即答
+- 可随时打断，上下文只保留用户真正听到的部分
+- 模型说话时可插话，输出不停
+- 兼容 OpenAI 的 `/v1/chat/completions` 与 `/v1/completions`：停止串、logprobs、`n`、JSON Schema / 正则 / EBNF 约束
+- DeepSeek（V2、V3、R1 及其蒸馏版）、Qwen2、Qwen3、Llama、MiMo；多卡、多机张量并行，专家并行；预填充与解码分离，可跨机；Prometheus 指标
+- 投机解码（历史文本、模型自带的 MTP 层或 EAGLE-3）、按请求选择的 LoRA、AWQ、GPTQ 与 DeepSeek-V3 的 FP8 权重
+
+设计与限制见 [docs/design.md](docs/design.md)，实测见 [docs/benchmark.md](docs/benchmark.md)。
+
+## 运行
+
+```bash
+pip install -e '.[cuda,fast,structured]'
+duplex-infer /models/DeepSeek-R1-Distill-Qwen-1.5B            # 多卡加 --tensor-parallel N
+```
+
+可选功能：
+
+```bash
+duplex-infer MODEL --speculative 8              # 猜后续 token：用模型的 MTP 层，没有则从会话历史
+duplex-infer MODEL --draft-model /models/eagle3 # 用 EAGLE-3 模型猜，忙时自动少猜
+duplex-infer MODEL --lora support=/adapters/a   # 可重复；请求里用 "model": "support" 选择
+duplex-infer MODEL --quantize                   # 加载时量化：稠密模型 4 位，MoE 专家 FP8；AWQ、GPTQ 与 FP8 权重会自动识别
+duplex-infer MODEL --quantize --keep-unpacked   # 另存 bf16 副本，用显存换高并发时的速度
+duplex-infer MODEL --prefill-gpu                # 另一张卡读长输入，进行中的回答不停顿；可给出张数
+duplex-infer MODEL --tensor-parallel 2 --prefill-gpu        # 两张卡回答，另外两张读长输入
+duplex-infer MODEL --prefill-gpu --prefill-size 2           # 一张卡回答，另外两张合起来读
+duplex-infer MODEL --prefill-gpu --nodes 2 --node-rank 0 --master 10.0.0.1:29500           # 那张卡在另一台机器上
+duplex-infer MODEL --tensor-parallel 2 --expert-parallel   # 每张卡持有一部分完整的专家，而不是每个专家的一部分
+duplex-infer MODEL --tensor-parallel 2 --expert-parallel --balance-experts 4   # 并按热度加副本、重新分布
+duplex-infer MODEL --tensor-parallel 16 --nodes 2 --node-rank 0 --master 10.0.0.1:29500   # 每台机器各运行一次，只改 node-rank
+```
+
+默认只监听 127.0.0.1。要对外提供服务，请设置 `--api-key`（或环境变量 `DUPLEX_API_KEY`）。`/metrics` 输出首字延迟、token 间隔和 KV 占用。
+
+```python
+from duplex_infer.client import DuplexClient
+
+async with DuplexClient(policy="interrupt") as c:
+    await c.append("帮我介绍一下")      # 立即预填充
+    await c.append("全双工通信")
+    await c.commit()                    # 开始回答
+    async for m in c:                   # 收的同时随时可以再 append
+        print(m)
+```
+
+## 协议 `/v1/duplex`
+
+每条 WebSocket 消息是一个 JSON 对象，由 `type` 区分。
+
+| 客户端 → 服务端 | 作用 |
+|---|---|
+| `session.create` | 可选 `model`（LoRA 名字）、`instructions`、`policy`、`thinking`、`max_tokens`、`temperature`、`top_p` |
+| `input.append` `{text}` | 追加用户输入 |
+| `input.update` `{text}` | 替换当前用户输入，用于 ASR 修正 |
+| `input.commit` | 用户说完 |
+| `response.cancel` | 停止回答 |
+| `playback` `{response_id, tokens}` | 已播放到第几个 token；不上报则视为全部听到 |
+
+| 服务端 → 客户端 | 说明 |
+|---|---|
+| `response.created` / `response.delta` | `delta` 含 `text` 和累计的 `tokens` |
+| `response.done` | `reason`：`stop` `length` `interrupted` `spliced` `cancelled` `error` |
+| `response.truncated` | 生成已结束但播放中被打断，`kept_tokens` 为保留量 |
+| `error` | 坏消息不会断开会话 |
+
+`policy` 决定模型说话时新输入的含义：`interrupt` 立即打断；`inject` 在提交时插入，输出不停；`queue` 等说完再答。
+
+## 测试
+
+```bash
+pip install -e '.[dev]' && pytest          # test_cuda.py 需要 GPU，其余在 CPU 上运行
+ACCEL=NVIDIA-A800-SXM4-80GB:1 IMAGE=vllm/vllm-openai:v0.35.0 bench/run.sh my-job "bash bench/salty_job.sh"   # 在 Salty 上与 vLLM 同卡对比
+```
