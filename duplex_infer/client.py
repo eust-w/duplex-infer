@@ -58,3 +58,42 @@ class DuplexClient:
                 yield await self.recv()
             except ConnectionError:
                 return
+
+
+class VoiceClient:
+    """Async client for /v1/voice, for models that listen and speak at once. Sound is 16-bit mono at 24 kHz.
+    Options: temperature, top_k, text_temperature, text_top_k, seed."""
+
+    def __init__(self, url: str = "ws://127.0.0.1:8100/v1/voice", **options):
+        self.url, self.options = url, options
+
+    async def __aenter__(self) -> "VoiceClient":
+        self._http = aiohttp.ClientSession()
+        try:
+            self._ws = await self._http.ws_connect(self.url, max_msg_size=0)
+            await self._ws.send_json({"type": "session.create", **self.options})
+            first = await self._ws.receive_json()
+            if first["type"] != "session.created":
+                raise RuntimeError(first.get("message", first))
+            self.lag = first["lag_frames"]  # the first speech comes after this many frames of sound, plus one
+        except BaseException:
+            await self._http.close()
+            raise
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        await self._ws.close()
+        await self._http.close()
+
+    async def hear(self, sound: bytes) -> None:
+        """Sends what the microphone picked up, in pieces of any size, silence included: time passes with it."""
+        await self._ws.send_bytes(sound)
+
+    async def recv(self) -> bytes | dict:
+        """80 ms of speech, or {"type": "text", "text", "frame"}, or an error."""
+        msg = await self._ws.receive()
+        if msg.type == aiohttp.WSMsgType.BINARY:
+            return msg.data
+        if msg.type == aiohttp.WSMsgType.TEXT:
+            return msg.json()
+        raise ConnectionError(f"voice socket closed ({msg.type.name})")

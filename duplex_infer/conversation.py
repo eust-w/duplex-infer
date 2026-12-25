@@ -8,7 +8,7 @@ from __future__ import annotations
 import itertools
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tokenizers import Tokenizer
 
@@ -142,6 +142,7 @@ class Conversation:
         self.next: Response | None = None  # spliced in, waiting for its first token
         self.buffer = ""  # input held back while the model keeps talking
         self.buffer_committed = False
+        self.cut: tuple[Response, str] | None = None  # the answer that new input interrupted, and what it answers
         self.failed: str | None = None
         self._n = itertools.count(1)
 
@@ -157,6 +158,8 @@ class Conversation:
             return self._input(m["text"], replace=kind == "input.update")
         if kind == "input.commit":
             return self._commit()
+        if kind == "response.resume":
+            return self._resume()
         if kind == "response.cancel":
             if not self._speaking():
                 return [], []
@@ -184,7 +187,11 @@ class Conversation:
             self.buffer = text if replace else self.buffer + text
             return [], []
         barge_in = self.policy == "interrupt" and self._speaking()
-        edits, out = self._interrupt("interrupted") if barge_in else ([], [])
+        edits, out = [], []
+        if barge_in:
+            r = self.next or self.resp
+            edits, out = self._interrupt("interrupted")
+            self.cut = r, self.asked
         if not replace:
             text = (self.text or "") + text
         return edits + [self._write_user(text)], out
@@ -207,7 +214,29 @@ class Conversation:
         self.text, self.ids = text, ids
         return edit
 
+    def _resume(self):
+        """What interrupted the answer was noise, or no more than an "uh-huh": forget it and carry on from the
+        last token that was heard."""
+        if not self.cut:
+            raise ValueError("no answer was interrupted, or new input has been committed since")
+        r, asked = self.cut
+        if not r.ends:  # nothing had been heard: answer again
+            write = self._write_user(asked)
+            edits, out = self._commit()
+            return [write] + edits, out
+        self.cut, self.text, self.resp = None, None, r
+        left = self.params.max_tokens - len(r.ends)
+        out = [{"type": "response.resumed", "response_id": r.id, "tokens": len(r.ends)}]
+        said, r.detok = r.detok.ids[:len(r.ends)], Detokenizer(self.fmt.tk)
+        for tok in said:
+            r.detok.push(tok)
+        if left < 1:
+            return [Edit(keep=r.ends[-1])], out + [self._done(r, "length")]
+        r.running, r.heard = True, len(r.ends)
+        return [Edit(keep=r.ends[-1], generate=replace(self.params, max_tokens=left), tag=r.id)], out
+
     def _start(self) -> tuple[Edit, Response]:
+        self.cut = None
         r = Response(f"resp_{next(self._n)}", Detokenizer(self.fmt.tk))
         self.asked, self.text = self.text, None
         return Edit(append=self.fmt.opening(self.thinking), generate=self.params, tag=r.id), r
@@ -255,9 +284,9 @@ class Conversation:
             out.append(self._done(r, reason, heard))
         else:
             out.append({"type": "response.truncated", "response_id": r.id, "kept_tokens": heard})
+        del r.ends[heard:]
         if heard:
-            keep: int | tuple[str, int] = r.ends[heard - 1]
-            del r.ends[heard:]
+            keep: int | tuple[str, int] = r.ends[-1]
         else:
             # Nothing was heard, so the turn had not really ended: let the user carry on with it.
             keep = ("user", len(self.ids))

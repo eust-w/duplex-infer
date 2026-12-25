@@ -1,4 +1,4 @@
-"""Fetch a checkpoint from ModelScope. Usage: fetch.py <[org/]name> <dir> <random|same|real|draft>
+"""Fetch a checkpoint from ModelScope. Usage: fetch.py <[org/]name> <dir> <random|same|real|draft|voice>
 
 "random" fetches no weights. "same" writes random ones to disk, for a fair comparison of mixtures of
 experts: servers that each make up their own do not spread tokens over equally many experts."""
@@ -56,6 +56,15 @@ def get(file, optional=False):
     sys.exit(f"giving up on {file}")
 
 
+if weights == "voice":  # Moshi: no two releases name their files alike
+    api = BASE.replace("/models/", "/api/v1/models/").replace("resolve/master/", "repo/files?Revision=master")
+    with urllib.request.urlopen(urllib.request.Request(api, headers={"User-Agent": "curl/8"}), timeout=30) as r:
+        names = [f["Path"] for f in json.load(r)["Data"]["Files"]]
+    for f in names:
+        if "/" not in f and (f.endswith((".safetensors", ".model")) or f == "config.json"):
+            get(f)
+    open(ready, "w").close()
+    sys.exit()
 get("config.json")
 for f in ("tokenizer.json", "tokenizer_config.json"):
     get(f, optional=weights == "draft")

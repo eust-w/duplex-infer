@@ -329,14 +329,14 @@ class Model:
 
     @torch.inference_mode()
     def forward(self, tokens, pos, slots, last, attend, adapter=None):
-        """tokens/pos/slots: [M], see ops.py for the layout; slots are the flat pool positions the
+        """tokens/pos/slots: [M], see ops.py for the layout, or [M, H] what stands for the tokens; slots are the flat pool positions the
         new keys are written to; adapter: LoRA choice per token, if any are loaded. Returns logits for
         the tokens at ``last`` (all, if None), and of all tokens what a layer that drafts needs.
 
         Stale keys left behind by a rollback sit beyond every reader's kv_len, so nobody sees them.
         """
         mask = None if adapter is None else self.masks[adapter]
-        x = F.embedding(tokens, self.embed)
+        x = tokens if tokens.is_floating_point() else F.embedding(tokens, self.embed)
         h = self.ops.norm(x, self.layers[0]["norm1"], self.cfg.rms_eps)
         norms = [w["norm1"] for w in self.layers[1:]] + [self.final_norm]
         taps, seen = self.eagle.taps if self.eagle else (), []
@@ -766,7 +766,7 @@ class Checkpoint:
     def __init__(self, path: str):
         from safetensors import safe_open
 
-        files = sorted(glob.glob(os.path.join(path, "*.safetensors")))
+        files = [path] if os.path.isfile(path) else sorted(glob.glob(os.path.join(path, "*.safetensors")))
         if not files:
             raise FileNotFoundError(f"no .safetensors files in {path}")
         self.files = {}  # tensor name -> open file

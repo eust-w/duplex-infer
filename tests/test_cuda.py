@@ -291,3 +291,77 @@ def test_sampling_without_seeds(top_p):
     got = torch.bincount(ids, minlength=5).float() / 8000
     assert (got - want).abs().max() < 0.03, got
     assert (got[want == 0] == 0).all()
+
+
+def test_voice_matches_the_portable_code(monkeypatch):
+    """A model that listens and speaks at once, on the GPU with and without graphs, and on the CPU with float32.
+    Tokens of a random model are often close calls that rounding decides, so all get the same past before every
+    frame, and what counts is how far apart the logits are."""
+    pytest.importorskip("moshi.models.loaders")
+    import pathlib
+    import tempfile
+
+    import test_moshi
+
+    from duplex_infer import moshi
+
+    with tempfile.TemporaryDirectory() as d:
+        path = test_moshi.publish((test_moshi.original_codec(), test_moshi.original_model()), pathlib.Path(d))
+        kinds = {"cpu": ("cpu", torch.float32, False), "rounded": ("cpu", torch.bfloat16, False),
+                 "eager": ("cuda", torch.bfloat16, False), "graph": ("cuda", torch.bfloat16, True)}
+        models = {k: moshi.Moshi.load(path, num_blocks=16, block_size=16, sessions=4, device=x, dtype=t) for k, (x, t, _) in kinds.items()}
+    graphs = {k: moshi.FrameGraphs(models[k], 4, g) for k, (_, _, g) in kinds.items()}
+    assert graphs["graph"].graphs and not graphs["eager"].graphs
+    seen, pick = [], moshi.pick
+    monkeypatch.setattr(moshi, "pick", lambda logits, *a: (seen.append(logits.float().cpu()), pick(logits, *a))[1])
+    sound = [test_moshi.speech(30, i) for i in range(3)]
+    error, equal, wave = {"rounded": 0.0, "eager": 0.0}, [], []
+    for t in range(30):
+        rows = [i for i in range(3) if t >= 3 * i]  # 1, 2 and then 3 sessions; the graph is for 4
+        n, at = len(rows), torch.tensor([t - 3 * i for i in rows])
+        blocks = [[1 + 4 * i + j for j in range(s // 16 + 1)] for i, s in zip(rows, at.tolist())]
+        given = (torch.stack([sound[i][s] for i, s in zip(rows, at)]), torch.tensor(rows) + 1, at, torch.ones(n, dtype=torch.long),
+                 torch.tensor([b[-1] * 16 for b in blocks]) + at % 16, torch.zeros(n, 2), torch.full((n, 2), 25))
+        out, logits = {}, {}
+        for k, m in models.items():
+            m.tokens.copy_(models["cpu"].tokens if k != "cpu" else m.tokens)
+        for k, m in models.items():
+            seen.clear()
+            out[k] = [x.float().cpu() for x in graphs[k].run(*given, torch.zeros(n, 9, moshi.TOP_K, device=m.device), at.int() + 1,
+                                                             torch.tensor(sum(blocks, []), dtype=torch.int32))]
+            logits[k] = seen[0] if seen else None
+        for k in error:
+            error[k] = max(error[k], float((logits[k] - logits["cpu"]).norm() / logits["cpu"].norm()))
+        a, b = (models[k].tokens[torch.tensor(rows) + 1, :9].cpu() for k in ("eager", "graph"))
+        equal.append((a == b).float().mean())
+        wave.append(float((out["eager"][0] - out["graph"][0]).norm() / out["eager"][0].norm()))
+    print(error, torch.stack(equal).mean(), max(wave))
+    assert error["eager"] < 2 * error["rounded"] + 0.01, error
+    assert torch.stack(equal).mean() > 0.9
+    assert sorted(wave)[len(wave) // 2] < 0.05, wave
+
+
+def test_voices_share_prompts_on_the_gpu():
+    """Opening, prompts and moving windows, with graphs."""
+    pytest.importorskip("moshi.models.loaders")
+    import pathlib
+    import tempfile
+
+    import test_moshi
+    import test_voice
+
+    with tempfile.TemporaryDirectory() as d:
+        path = test_moshi.publish((test_moshi.original_codec(), test_moshi.original_model()), pathlib.Path(d))
+        e = test_voice.engine(path, device="cuda", dtype=torch.bfloat16, block_size=4, num_blocks=60)
+    first = []
+    for sid in ("a", "b", "c"):
+        assert e.open(sid, test_voice.Voice(**test_voice.GREEDY), [5, 6, 7]) is None
+        first.append(e.moshi.tokens[e.sessions[sid].slot].clone())
+        e.hear(sid, test_voice.samples(test_moshi.speech(60, 1)))
+    assert torch.equal(first[0][:, 15 % 3], first[1][:, 15 % 3]) and e.stats["prompts"] == 1  # step 15 is the first
+    said = {sid: [] for sid in e.sessions}
+    while e.has_work:
+        for f in e.step():
+            said[f.sid].append((f.text, f.sound))
+    assert said["a"] == said["b"] == said["c"] and len(said["a"]) == 60
+    assert all(len(s.blocks) <= 10 for s in e.sessions.values())

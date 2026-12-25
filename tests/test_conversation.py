@@ -90,6 +90,57 @@ def test_barge_in_after_generation_finished_but_still_playing(model_dir):
     assert r.out[-1] == {"type": "response.truncated", "response_id": "resp_1", "kept_tokens": 3}
 
 
+def test_answer_resumes_after_a_false_interruption(model_dir):
+    calm = Rig(model_dir, max_tokens=20)
+    r = Rig(model_dir, max_tokens=20)
+    for x in (calm, r):
+        x.send("input.append", text="hello")
+        x.send("input.commit")
+    calm.step(20)
+    r.step(12)
+    for heard, revise in ((5, False), (9, True)):  # it can happen again
+        r.send("playback", response_id="resp_1", tokens=heard)
+        r.send("input.append", text="how")
+        if revise:
+            r.send("input.update", text="hello")
+        r.step(2)
+        r.send("response.resume")
+        assert r.out[-1] == {"type": "response.resumed", "response_id": "resp_1", "tokens": heard}
+        r.step(4)
+    r.step(20)
+    assert r.log == calm.log  # as if nothing had happened
+    assert r.out[-1]["type"] == "response.done" and r.out[-1]["tokens"] == 20 and r.out[-1]["reason"] == "length"
+    text, at = "", 0
+    whole = "".join(m["text"] for m in calm.out if m["type"] == "response.delta")
+    for m in r.out:  # what was sent after resuming continues the text of the tokens that were kept
+        if m["type"] == "response.resumed":
+            text, at = r.fmt.tk.decode(r.log[-20:][:m["tokens"]]), m["tokens"]
+        elif m["type"] == "response.delta":
+            text += m["text"]
+    assert at == 9 and text == whole
+    r.send("playback", response_id="resp_1", tokens=20)
+    r.send("input.append", text="how")
+    with pytest.raises(ValueError):
+        r.send("response.resume")  # that one had been heard to the end
+
+
+def test_nothing_heard_resumes_with_a_new_answer(model_dir):
+    r = Rig(model_dir, max_tokens=8)
+    r.send("input.append", text="hello")
+    r.send("input.commit")
+    r.step(3)
+    r.send("playback", response_id="resp_1", tokens=0)
+    r.send("input.append", text="how")
+    r.send("response.resume")
+    assert r.log[:-1] == r.fmt.bos + r.turn("hello") + r.fmt.opening(False) or r.log == r.fmt.bos + r.turn("hello") + r.fmt.opening(False)
+    r.step(8)
+    assert r.kinds()[-2:] == [("response.created", None), ("response.done", "length")]
+    r.send("input.append", text="how")
+    r.send("input.commit")
+    with pytest.raises(ValueError):
+        r.send("response.resume")
+
+
 def test_premature_commit_reopens_the_user_turn(model_dir):
     r = Rig(model_dir)
     r.send("input.append", text="hello wor")

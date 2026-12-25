@@ -44,12 +44,13 @@ def _engine_main(model_dir: str, cfg: EngineConfig, recv, send) -> None:
 class EngineClient:
     """Async handle on the engine process. Commands passed in one ``send`` apply atomically."""
 
-    def __init__(self, model_dir: str, cfg: EngineConfig):
+    def __init__(self, model_dir: str, cfg, main=_engine_main, daemon: bool | None = None):
+        if daemon is None:
+            daemon = cfg.tensor_parallel == 1 and not apart(cfg)  # daemons cannot have children
         ctx = mp.get_context("spawn")
         child_recv, self.tx = ctx.Pipe(duplex=False)
         self.rx, child_send = ctx.Pipe(duplex=False)
-        self.proc = ctx.Process(target=_engine_main, args=(model_dir, cfg, child_recv, child_send),
-                                daemon=cfg.tensor_parallel == 1 and not apart(cfg))  # daemons cannot have children
+        self.proc = ctx.Process(target=main, args=(model_dir, cfg, child_recv, child_send), daemon=daemon)
         self.proc.start()
         child_recv.close()
         child_send.close()
@@ -98,6 +99,10 @@ class EngineClient:
         self.handlers[sid] = handler
         self.send(("open", sid, adapter), *(("edit", sid, e) for e in edits))
 
+    def start_session(self, sid: str, handler, *options) -> None:
+        self.handlers[sid] = handler
+        self.send(("open", sid, *options))
+
     def edit(self, sid: str, edits: list[Edit]) -> None:
         if edits:
             self.send(*(("edit", sid, e) for e in edits))
@@ -124,15 +129,18 @@ def _merge(messages: list[dict]) -> list[dict]:
     return out
 
 
-class Server:
-    def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None):
-        self.fmt = ChatFormat(model_dir)
+class Front:
+    """What servers have in common, whatever the engine behind them does."""
+
+    def __init__(self, model_dir: str, engine: EngineClient, api_key: str | None):
         self.model_name = os.path.basename(os.path.normpath(model_dir))
-        self.max_len, self.lora = cfg.max_len, cfg.lora
-        self.engine = EngineClient(model_dir, cfg)
-        self.metrics = Metrics()
-        self.completions = Completions(self)
-        self.api_key = api_key
+        self.engine, self.api_key = engine, api_key
+
+    def routes(self) -> list:
+        raise NotImplementedError
+
+    async def prometheus(self, _):
+        raise NotImplementedError
 
     def app(self) -> web.Application:
         @web.middleware
@@ -145,9 +153,7 @@ class Server:
 
         app = web.Application(middlewares=[auth], client_max_size=64 * 2**20)
         app.add_routes([
-            web.get("/v1/duplex", self.duplex),
-            web.post("/v1/chat/completions", self.completions.handle),
-            web.post("/v1/completions", self.completions.handle),
+            *self.routes(),
             web.get("/v1/models", self.models),
             web.get("/health", self.health),
             web.get("/stats", self.stats),
@@ -174,6 +180,26 @@ class Server:
         return web.json_response({"status": "ok"})
 
     async def models(self, _):
+        return web.json_response({"object": "list", "data": [{"id": self.model_name, "object": "model"}]})
+
+    async def stats(self, _):
+        return web.json_response(await self.engine.stats())
+
+
+class Server(Front):
+    def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None):
+        super().__init__(model_dir, EngineClient(model_dir, cfg), api_key)
+        self.fmt = ChatFormat(model_dir)
+        self.max_len, self.lora = cfg.max_len, cfg.lora
+        self.metrics = Metrics()
+        self.completions = Completions(self)
+
+    def routes(self) -> list:
+        return [web.get("/v1/duplex", self.duplex),
+                web.post("/v1/chat/completions", self.completions.handle),
+                web.post("/v1/completions", self.completions.handle)]
+
+    async def models(self, _):
         return web.json_response({"object": "list", "data": [
             {"id": name, "object": "model"} for name in (self.model_name, *self.lora)]})
 
@@ -184,9 +210,6 @@ class Server:
         if model not in self.lora:
             raise ValueError(f"unknown model {model!r}")
         return model
-
-    async def stats(self, _):
-        return web.json_response(await self.engine.stats())
 
     async def prometheus(self, _):
         return web.Response(text=self.metrics.render(await self.engine.stats()))
@@ -279,6 +302,10 @@ def main() -> None:
     p.add_argument("--speculative", type=int, default=0, metavar="N",
                    help="guess up to N tokens per step, with the model's MTP layer or else from earlier text")
     p.add_argument("--draft-model", metavar="DIR", help="an EAGLE-3 model that does the guessing; 3 tokens by default")
+    p.add_argument("--max-sessions", type=int, default=32, help="for a voice model: people who can talk to it at once")
+    p.add_argument("--look-back", type=float, metavar="SECONDS",
+                   help="for a voice model: how far it remembers, at most and by default 240; less takes less memory")
+    p.add_argument("--voices", metavar="DIR", help="for PersonaPlex: recordings of people to speak like, by file name")
     p.add_argument("--api-key", default=os.environ.get("DUPLEX_API_KEY"))
     p.add_argument("--no-cuda-graphs", action="store_true")
     p.add_argument("--random-weights", action="store_true", help="for performance work")
@@ -286,6 +313,12 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     import torch
 
+    from .moshi import find
+    if find(a.model):
+        from .voice import VoiceConfig, VoiceServer
+        voice = VoiceConfig(max_sessions=a.max_sessions, kv_memory_gb=a.kv_memory_gb, device=a.device, dtype=getattr(torch, a.dtype),
+                            context=int(a.look_back * 12.5) if a.look_back else None, cuda_graphs=not a.no_cuda_graphs, voices=a.voices)
+        return web.run_app(VoiceServer(a.model, voice, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
     cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, max_batch=a.max_batch,
                        prefill_budget=a.prefill_budget, device=a.device, dtype=getattr(torch, a.dtype),
                        tensor_parallel=a.tensor_parallel, expert_parallel=a.expert_parallel, spare_experts=a.balance_experts, prefill_gpu=max(1, a.nodes - a.answer_nodes) if a.prefill_gpu < 0 else a.prefill_gpu,

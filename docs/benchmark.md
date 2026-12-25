@@ -269,9 +269,46 @@ SGLang 不猜的单路按 TPOT 折算：它的首个请求在预热，首字长�
 **`--quantize`**：7B 单卡随机权重，bf16 对 4 位：单路 97 对 **170**，16 路 1090 对 **1151**，64 路 **2344** 对 1615。
 4 位权重适合显存不足或并发不高时，高并发时应使用 bf16。
 
+## 语音：Moshi
+
+`kyutai/moshiko-pytorch-bf16` 的真实权重，一张 A800，经 WebSocket 实测。每人每 80 毫秒发一帧声音，彼此错开；
+等待时间从客户端发出一帧算起，到收到对应的一帧回答为止，超过 80 毫秒算迟到。每种情况 15 秒，测一次。
+
+| 同时对话 | 刚开始：p50 / p99 毫秒 | 已聊满 4 分钟：p50 / p99 毫秒 | 满窗口时迟到 |
+|---|---|---|---|
+| 1 | 22.7 / 23.9 | | |
+| 8 | 31.0 / 40.9 | | |
+| 16 | 30.8 / 40.8 | | |
+| 24 | 31.3 / 41.6 | 46.0 / 61.5 | 0% |
+| 32 | 33.6 / 45.2 | 57.0 / 76.1 | 0.2% |
+| 36 | 32.6 / 43.3 | 64.6 / 88.8 | 13% |
+
+所以一张 80 GB 的卡以 32 人为宜。聊满后变慢，是因为每一帧要回看 3000 帧。压测发送的是噪声，不影响计算量。
+
+让两个会话互相听对方说话，40 秒里你来我往、语句连贯，会问地名并接着聊。
+
+与官方 PyTorch 实现（`moshi` 0.2.13，默认开启它自己的 CUDA 图）比较处理一帧的时间，毫秒 p50。官方的服务端一次只接待一人，
+多人是直接调用它的模型、让大家步调一致时测的；它的耗时与聊了多久无关，因为总是读整个窗口，所以应与本项目满窗口时比。
+
+| 同时对话 | 官方 | 本项目，刚开始 | 本项目，满窗口 |
+|---|---|---|---|
+| 1 | 27.6 | **18.7** | **19.7** |
+| 8 | 37.6 | **20.9** | **28.2** |
+| 16 | 46.7 | **22.9** | **37.0** |
+| 32 | 未测 | 24.1 | 51.6 |
+
+100 帧的人设提示首次读入 29 毫秒，之后的会话共用它，打开只需 15 毫秒。期间其他人的下一帧会晚这么久。
+
+**结果是否与官方相同**，用 60 秒的真实语音核对：
+
+- 每帧都给相同的历史，以官方 float32 的选择为准：文字一致的比例，官方 bf16 为 99.5%，本项目 99.2%；8 路声音各为 87%–98% 与 88%–98%。
+  差别来自 bf16 的舍入。贪心生成时，一个 token 不同就会改变后文，30 秒的对话从第 64 帧起与官方分开。
+- 按默认参数采样，两段语音，每段本项目与官方各生成 64 次：词数、撇号数、文字中断的次数和停顿的比例都在统计误差内一致。
+  偶尔出现的 "It' very peaceful" 这类漏字母，官方同样会有，频率相当。
+
 ## 未测
 
-完整的 V3 671B，更长的上下文，四卡以上（四卡只测过 7B 和 V2-Lite，未与 vLLM 对照），量化或 LoRA 与多卡同时使用时的速度，真实的 LoRA 适配器（含路由专家上的），MoE 模型的真实 AWQ / GPTQ 权重（只用小模型核对过结果），以及真实权重的 7B。
+Moshi 与 sglang-omni 的同卡对比、PersonaPlex 的真实权重（需先在 Hugging Face 接受许可；只用小模型对照过官方代码）、8 路和 16 路以外的官方多人耗时，完整的 V3 671B，更长的上下文，四卡以上（四卡只测过 7B 和 V2-Lite，未与 vLLM 对照），量化或 LoRA 与多卡同时使用时的速度，真实的 LoRA 适配器（含路由专家上的），MoE 模型的真实 AWQ / GPTQ 权重（只用小模型核对过结果），以及真实权重的 7B。
 
 ## 复现
 
@@ -280,4 +317,15 @@ export ACCEL=NVIDIA-A800-SXM4-80GB:2 MEM=200Gi IMAGE=vllm/vllm-openai:v0.35.0
 bench/run.sh job-1 "SERVERS=duplex-infer bash bench/compare.sh; bash bench/features_job.sh"
 bench/run.sh job-2 "bash bench/install_sglang.sh; export PATH=/tmp/sg/bin:\$PATH SERVERS=sglang; bash bench/compare.sh; bash bench/features_job.sh quote awq gptq mtp eagle"
 bench/run.sh job-3 "SERVERS=vllm bash bench/compare.sh"
+```
+
+语音（镜像里另装 `sphn sentencepiece einops`，以及 `pip install --no-deps moshi`）：
+
+```bash
+python bench/fetch.py kyutai/moshiko-pytorch-bf16 /tmp/moshiko voice
+python bench/voice.py steps /tmp/moshiko 1 8 16 24 32
+duplex-infer /tmp/moshiko --max-sessions 36 --kv-memory-gb 54 &
+python bench/voice.py talk ws://127.0.0.1:8100/v1/voice 40 /tmp/said
+python bench/voice.py load ws://127.0.0.1:8100/v1/voice 32 15 240      # 32 人，先灌入 240 秒，再实时 15 秒
+CUDA_VISIBLE_DEVICES=1 python bench/voice.py original /tmp/moshiko /tmp/said-0.npy 1 8 16
 ```

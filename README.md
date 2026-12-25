@@ -5,6 +5,7 @@ DuplexInfer：面向全双工模型的推理框架，旨在让模型在同一会
 - 用户说话时就预填充，说完即答
 - 可随时打断，上下文只保留用户真正听到的部分
 - 模型说话时可插话，输出不停
+- 原生双工语音模型 Moshi：同时听和说，多人合批，兼容官方客户端的协议
 - 兼容 OpenAI 的 `/v1/chat/completions` 与 `/v1/completions`：停止串、logprobs、`n`、JSON Schema / 正则 / EBNF 约束
 - DeepSeek（V2、V3、R1 及其蒸馏版）、Qwen2、Qwen3、Llama、MiMo；多卡、多机张量并行，专家并行；预填充与解码分离，可跨机；Prometheus 指标
 - 投机解码（历史文本、模型自带的 MTP 层或 EAGLE-3）、按请求选择的 LoRA、AWQ、GPTQ 与 DeepSeek-V3 的 FP8 权重
@@ -59,16 +60,41 @@ async with DuplexClient(policy="interrupt") as c:
 | `input.update` `{text}` | 替换当前用户输入，用于 ASR 修正 |
 | `input.commit` | 用户说完 |
 | `response.cancel` | 停止回答 |
+| `response.resume` | 刚才的打断不算（噪声，或只是"嗯"了一声）：丢掉新输入，从听到的位置接着说；新输入提交前有效 |
 | `playback` `{response_id, tokens}` | 已播放到第几个 token；不上报则视为全部听到 |
 
 | 服务端 → 客户端 | 说明 |
 |---|---|
 | `response.created` / `response.delta` | `delta` 含 `text` 和累计的 `tokens` |
 | `response.done` | `reason`：`stop` `length` `interrupted` `spliced` `cancelled` `error` |
+| `response.resumed` | `tokens` 为接续的位置，此后的 `delta` 从这里往下接 |
 | `response.truncated` | 生成已结束但播放中被打断，`kept_tokens` 为保留量 |
 | `error` | 坏消息不会断开会话 |
 
 `policy` 决定模型说话时新输入的含义：`interrupt` 立即打断；`inject` 在提交时插入，输出不停；`queue` 等说完再答。
+
+## 语音 `/v1/voice`
+
+模型目录里是 Moshi（如 `kyutai/moshiko-pytorch-bf16`）时，服务器自动改为语音服务：
+
+```bash
+pip install -e '.[cuda,fast,voice]'
+duplex-infer /models/moshiko --max-sessions 32 --kv-memory-gb 50   # 每人满 4 分钟约占 1.5 GB；--look-back 60 只回看一分钟
+```
+
+第一条消息是 `{"type": "session.create"}`，可带 `temperature`、`top_k`、`text_temperature`、`text_top_k`、`seed`。
+此后双向都是二进制的 16 位单声道 24 kHz 声音，客户端发送的长度不限，静音也要发；服务端每 80 毫秒回一帧，
+说出文字时另发 `{"type": "text", "text", "frame"}`。满员时握手前就返回 503；5 分钟没有收到声音则断开。
+PersonaPlex 还可带 `voice`（权重自带的音色，或 `--voices 目录` 里录音的文件名）和 `instructions`（扮演谁）；Moshi 没有为此训练过。
+官方客户端可直接连 `/api/chat`（Opus，需要 `sphn`）。
+
+```python
+from duplex_infer.client import VoiceClient
+
+async with VoiceClient(seed=1) as c:
+    await c.hear(microphone_bytes)      # 一直发
+    speech_or_text = await c.recv()     # 同时一直收
+```
 
 ## 测试
 

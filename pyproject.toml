@@ -13,7 +13,8 @@ dependencies = ["torch>=2.4", "numpy", "safetensors", "tokenizers<1", "aiohttp"]
 cuda = ["flashinfer-python", "triton"]
 fast = ["uvloop", "orjson"]
 structured = ["xgrammar"]
-dev = ["pytest", "transformers", "xgrammar"]
+voice = ["sentencepiece", "sphn"]
+dev = ["pytest", "transformers", "xgrammar", "moshi"]
 
 [project.scripts]
 duplex-infer = "duplex_infer.server:main"
