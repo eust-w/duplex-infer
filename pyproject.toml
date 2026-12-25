@@ -14,7 +14,7 @@ cuda = ["flashinfer-python", "triton"]
 fast = ["uvloop", "orjson"]
 structured = ["xgrammar"]
 voice = ["sentencepiece", "sphn"]
-dev = ["pytest", "transformers", "xgrammar", "moshi"]
+dev = ["pytest", "transformers", "xgrammar", "moshi", "openai[realtime]", "torchvision", "pillow", "scipy"]
 
 [project.scripts]
 duplex-infer = "duplex_infer.server:main"

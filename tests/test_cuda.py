@@ -2,6 +2,7 @@
 import json
 import random
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -365,3 +366,36 @@ def test_voices_share_prompts_on_the_gpu():
             said[f.sid].append((f.text, f.sound))
     assert said["a"] == said["b"] == said["c"] and len(said["a"]) == 60
     assert all(len(s.blocks) <= 10 for s in e.sessions.values())
+
+
+@pytest.mark.parametrize("streaming", ["exact", "cached"])
+def test_vjepa_streams(tmp_path, streaming):
+    """Sessions that remember more and less share batches; the result is that of the slow path on the CPU."""
+    from transformers import VJEPA2Config, VJEPA2Model
+
+    from duplex_infer.stream import Observation, Scheduler, StreamConfig
+    from duplex_infer.vjepa import JepaBackend
+
+    torch.manual_seed(0)
+    VJEPA2Model(VJEPA2Config(crop_size=64, frames_per_clip=16, hidden_size=128, num_attention_heads=2, num_hidden_layers=3, pred_hidden_size=64,
+                             pred_num_attention_heads=2, pred_num_hidden_layers=2)).save_pretrained(tmp_path)
+    video = np.random.default_rng(0).integers(0, 256, (3, 24, 64, 64, 3), np.uint8)
+
+    def run(device):
+        events, cfg = [], StreamConfig(max_sessions=3, num_blocks=40, max_window=16, streaming=streaming, device=device, dtype=torch.bfloat16)
+        s = Scheduler(JepaBackend(str(tmp_path), cfg), cfg, events.extend)
+        for j in range(3):
+            s.open(str(j), {"output": "full", "window_frames": 12, "horizon_frames": 2})
+        for i in range(0, 24, 2):
+            for j in range(3):
+                if i >= 4 * j:
+                    s.observe(Observation(str(j), i, i, "video", video[j, i:i + 2]))
+            while s.step():
+                pass
+        assert not [e for e in events if e.type == "worker_error"]
+        return {(e.sid, e.type, e.sequence_id): torch.from_numpy(e.array).float() for e in events if e.array is not None}
+
+    a, b = run("cuda"), run("cpu")
+    assert a.keys() == b.keys() and len(a) == 60
+    for k in a:
+        assert (a[k] - b[k]).norm() < 0.05 * b[k].norm(), k

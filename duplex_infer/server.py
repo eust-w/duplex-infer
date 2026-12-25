@@ -22,6 +22,7 @@ from .conversation import ChatFormat, Conversation
 from .engine import Edit, Engine, EngineConfig, EngineLoop, SamplingParams
 from .metrics import Metrics
 from .parallel import apart, serve_node
+from .realtime import ChatTalk, merge
 from .wire import drain, dumps, new_event_loop
 
 log = logging.getLogger("duplex_infer")
@@ -146,7 +147,10 @@ class Front:
         @web.middleware
         async def auth(request, handler):
             given = request.headers.get("Authorization", "").removeprefix("Bearer ")
-            if self.api_key and request.path != "/health" and not hmac.compare_digest(
+            if not given:  # browsers can only send it along with the names of protocols
+                offered = request.headers.get("Sec-WebSocket-Protocol", "").split(",")
+                given = next((x.strip().removeprefix("openai-insecure-api-key.") for x in offered if "openai-insecure-api-key." in x), "")
+            if self.api_key and request.path not in ("/health", "/healthz", "/readyz") and not hmac.compare_digest(
                     given.encode(), self.api_key.encode()):
                 return web.json_response({"error": {"message": "invalid API key"}}, status=401)
             return await handler(request)
@@ -195,7 +199,7 @@ class Server(Front):
         self.completions = Completions(self)
 
     def routes(self) -> list:
-        return [web.get("/v1/duplex", self.duplex),
+        return [web.get("/v1/duplex", self.duplex), web.get("/v1/realtime", self.realtime),
                 web.post("/v1/chat/completions", self.completions.handle),
                 web.post("/v1/completions", self.completions.handle)]
 
@@ -213,6 +217,52 @@ class Server(Front):
 
     async def prometheus(self, _):
         return web.Response(text=self.metrics.render(await self.engine.stats()))
+
+    async def realtime(self, request):
+        """See realtime.py."""
+        name = request.query.get("model")
+        try:
+            adapter = self.adapter(name)
+        except ValueError as e:
+            return web.json_response({"error": {"message": str(e)}}, status=404)
+        ws = web.WebSocketResponse(heartbeat=30, protocols=("realtime",))
+        await ws.prepare(request)
+        sid, outbox, opened, timer = f"rt_{uuid.uuid4().hex}", asyncio.Queue(), False, self.metrics.timer("realtime")
+
+        def put(events) -> None:
+            for e in events:
+                if e["type"] == "response.created":
+                    timer.start()
+                outbox.put_nowait(e)
+
+        def on_event(ev) -> None:
+            timer.token(ev)
+            put(talk.token(ev))
+
+        def begin(preamble) -> None:
+            nonlocal opened
+            opened = True
+            self.engine.open(sid, on_event, preamble, adapter=adapter)
+
+        async def writer():
+            while True:
+                for e in merge(await drain(outbox)):
+                    await ws.send_str(dumps(e).decode())
+
+        talk = ChatTalk(self.fmt, name if adapter else self.model_name, begin, lambda edits: self.engine.edit(sid, edits))
+        put(talk.begin())
+        writing = asyncio.create_task(writer())
+        try:
+            async for msg in ws:
+                try:
+                    put(talk.receive(msg.data))
+                except (ValueError, TypeError, KeyError, AttributeError) as e:
+                    put(talk.refuse(e, msg.data))
+        finally:
+            writing.cancel()
+            if opened:
+                self.engine.close(sid)
+        return ws
 
     async def duplex(self, request):
         ws = web.WebSocketResponse(heartbeat=30)
@@ -268,11 +318,11 @@ class Server(Front):
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="duplex-infer")
-    p.add_argument("model", help="local model directory (HF layout)")
+    p.add_argument("model", help="local model directory (HF layout), or DeterministicTestBackend to try the protocol for streams without a model")
     p.add_argument("--host", default="127.0.0.1", help="use --api-key when exposing this")
     p.add_argument("--port", type=int, default=8100)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
+    p.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], help="bfloat16 by default, and float16 for V-JEPA 2, whose latents suffer from less precision")
     p.add_argument("--max-len", type=int, default=8192)
     p.add_argument("--kv-memory-gb", type=float, default=8.0)
     p.add_argument("--max-batch", type=int, default=128)
@@ -302,10 +352,15 @@ def main() -> None:
     p.add_argument("--speculative", type=int, default=0, metavar="N",
                    help="guess up to N tokens per step, with the model's MTP layer or else from earlier text")
     p.add_argument("--draft-model", metavar="DIR", help="an EAGLE-3 model that does the guessing; 3 tokens by default")
-    p.add_argument("--max-sessions", type=int, default=32, help="for a voice model: people who can talk to it at once")
+    p.add_argument("--max-sessions", type=int, default=32, help="for a voice model or V-JEPA 2: people who can use it at once")
     p.add_argument("--look-back", type=float, metavar="SECONDS",
                    help="for a voice model: how far it remembers, at most and by default 240; less takes less memory")
     p.add_argument("--voices", metavar="DIR", help="for PersonaPlex: recordings of people to speak like, by file name")
+    p.add_argument("--streaming", default="exact", choices=["exact", "cached"],
+                   help="for V-JEPA 2: encode the whole window for each chunk, as the original does, or only what is new, "
+                        "which is faster but only comes close; see docs/streams.md")
+    p.add_argument("--max-window", type=int, default=64, metavar="FRAMES", help="for V-JEPA 2: the longest window that a session may ask for")
+    p.add_argument("--max-wait-ms", type=float, default=0.0, help="for V-JEPA 2: hold back batches for others to join")
     p.add_argument("--api-key", default=os.environ.get("DUPLEX_API_KEY"))
     p.add_argument("--no-cuda-graphs", action="store_true")
     p.add_argument("--random-weights", action="store_true", help="for performance work")
@@ -313,7 +368,15 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     import torch
 
+    from . import vjepa
     from .moshi import find
+    if a.model == "DeterministicTestBackend" or vjepa.find(a.model):
+        from .stream import StreamConfig
+        from .stream_server import StreamServer
+        stream = StreamConfig(max_sessions=a.max_sessions, memory_gb=a.kv_memory_gb, max_window=a.max_window, max_wait_ms=a.max_wait_ms,
+                              streaming=a.streaming, device=a.device, dtype=getattr(torch, a.dtype or "float16"))
+        return web.run_app(StreamServer(a.model, stream, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
+    a.dtype = a.dtype or "bfloat16"
     if find(a.model):
         from .voice import VoiceConfig, VoiceServer
         voice = VoiceConfig(max_sessions=a.max_sessions, kv_memory_gb=a.kv_memory_gb, device=a.device, dtype=getattr(torch, a.dtype),

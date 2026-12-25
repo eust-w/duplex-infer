@@ -306,7 +306,68 @@ SGLang 不猜的单路按 TPOT 折算：它的首个请求在预热，首字长�
 - 按默认参数采样，两段语音，每段本项目与官方各生成 64 次：词数、撇号数、文字中断的次数和停顿的比例都在统计误差内一致。
   偶尔出现的 "It' very peaceful" 这类漏字母，官方同样会有，频率相当。
 
+## 视频流：V-JEPA 2
+
+真实权重，256×256。对照 transformers 的实现（与 Meta 的原实现结构相同）和 V-JEPA 2-AC 的官方源码。
+
+**结果是否相同**，取一段真实视频，每秒约 4 帧，窗口 16 帧，每次 2 帧。以 transformers 的 fp32 为准，数字是各图块潜变量的平均余弦 / 每步取平均后的余弦：
+
+| | ViT-L | ViT-g |
+|---|---|---|
+| 精确，fp32 | 1.000 / 1.000 | 1.000 / 1.000 |
+| 精确，fp16（默认） | 0.999 / 1.000 | 0.997 / 1.000 |
+| 精确，bf16 | 0.954 / 1.000 | 0.943 / 1.000 |
+| 缓存，每次 2 帧 | 0.775 / 0.963 | 0.778 / 0.970 |
+| 缓存，每次 4 帧 | 0.819 / 0.973 | 0.821 / 0.983 |
+| 缓存，每次 8 帧 | 0.876 / 0.977 | 0.876 / 0.986 |
+| 参照：transformers fp16 | 0.999 / 1.000 | 0.997 / 1.000 |
+| 参照：输入像素随机 ±1/255 | 0.862 / 0.993 | 0.892 / 0.999 |
+| 参照：拿上一步的结果充数 | 0.484 / 0.942 | 0.493 / 0.928 |
+
+这个模型对输入极其敏感，肉眼看不出的像素变化就会改变单个图块的潜变量，所以 bf16 不合适，默认用 fp16。
+**缓存模式不能当作原模型用**：取平均后的潜变量还算接近，单个图块差得多。只测了一段视频，也没有测它对下游任务的影响。
+fp32 下在 CPU 上逐个数比较，编码器、预测器的相对误差为 2e-5 和 4e-6；分类模型（ssv2）前三名的概率相差不超过 1e-5。
+
+**一张卡能带多少路**，每路每秒 4 帧、每 2 帧编码一次，即每 500 毫秒一块。延迟从客户端发出最后一帧算到收到潜变量，迟到指超过 500 毫秒：
+
+| ViT-L，窗口 16 帧 | p50 | p99 | 迟到 |
+|---|---|---|---|
+| 精确，1 路 | 22 ms | 25 ms | 0 |
+| 精确，32 路 | 158 ms | 268 ms | 0 |
+| 精确，40 路 | 898 ms | 1305 ms | 97% |
+| 缓存，1 路 | 15 ms | 17 ms | 0 |
+| 缓存，96 路 | 75 ms | 361 ms | 0 |
+| 缓存，128 路 | 69 ms | 533 ms | 3.3% |
+
+| ViT-g，窗口 16 帧，另预测后 2 帧 | 潜变量 p50 / p99 | 预测 p50 / p99 | 预测迟到 |
+|---|---|---|---|
+| 精确，1 路 | 51 / 60 ms | 55 / 64 ms | 0 |
+| 精确，8 路 | 140 / 265 ms | 227 / 456 ms | 0 |
+| 精确，12 路 | 385 / 703 ms | 510 / 809 ms | 53% |
+| 缓存，32 路 | 51 / 249 ms | 115 / 463 ms | 0.5% |
+| 缓存，40 路 | 47 / 465 ms | 102 / 718 ms | 9.9% |
+
+ViT-L 窗口 64 帧时，精确模式 4 路正常（p50 88 ms）、8 路过载；缓存模式 16 路正常，32 路迟到 3.8%。
+缓存模式的 p99 来自窗口满时的整体重编码；压测里各路同时开始，重编码也就撞在一起，这对它不利。
+过载时先保证编码，预测会被更新的取代（`superseded`）。单窗编码 20.5 ms，transformers 同卡同精度为 43.5 ms。1 路时服务本身的开销约 2 ms。
+
+**V-JEPA 2-AC 的推演**，用官方附带的机器人轨迹，从第一帧出发，与第二帧比距离。官方代码按它自己的规划器那样每次重算整段，用 fp16 autocast，每批 100 个候选：
+
+| 候选 × 步 | 官方 | 本项目 | |
+|---|---|---|---|
+| 1 × 1 | 99 ms | 7.9 ms | 12.5× |
+| 64 × 1 | 139 ms | 77 ms | 1.8× |
+| 25 × 2 | 221 ms | 68 ms | 3.3× |
+| 400 × 2 | 2379 ms | 1079 ms | 2.2× |
+| 64 × 8 | 5370 ms | 904 ms | 5.9× |
+
+都用 fp32 时，两边编码相差 1.2e-5，到目标的距离相差不到 0.0001，选出的最佳候选相同；本项目用 fp16 时距离最多差 0.001（各候选之间的差距为 0.05–0.08），最佳候选仍相同。
+每次测 3 遍取中位数。权重从 ModelScope 上的转存下载，核对过与 Meta 的原文件逐字节相同。
+
 ## 未测
+
+视频流：下游任务上的准确率、ViT-H 与 384 分辨率的真实权重、`diving48` 分类模型、对照 Meta 原实现的 V-JEPA 2（AC 除外）、在真实的机器人上使用。
+
 
 Moshi 与 sglang-omni 的同卡对比、PersonaPlex 的真实权重（需先在 Hugging Face 接受许可；只用小模型对照过官方代码）、8 路和 16 路以外的官方多人耗时，完整的 V3 671B，更长的上下文，四卡以上（四卡只测过 7B 和 V2-Lite，未与 vLLM 对照），量化或 LoRA 与多卡同时使用时的速度，真实的 LoRA 适配器（含路由专家上的），MoE 模型的真实 AWQ / GPTQ 权重（只用小模型核对过结果），以及真实权重的 7B。
 
@@ -317,6 +378,16 @@ export ACCEL=NVIDIA-A800-SXM4-80GB:2 MEM=200Gi IMAGE=vllm/vllm-openai:v0.35.0
 bench/run.sh job-1 "SERVERS=duplex-infer bash bench/compare.sh; bash bench/features_job.sh"
 bench/run.sh job-2 "bash bench/install_sglang.sh; export PATH=/tmp/sg/bin:\$PATH SERVERS=sglang; bash bench/compare.sh; bash bench/features_job.sh quote awq gptq mtp eagle"
 bench/run.sh job-3 "SERVERS=vllm bash bench/compare.sh"
+```
+
+视频流：
+
+```bash
+python bench/fetch.py facebook/vjepa2-vitl-fpc64-256 /tmp/vitl voice
+python bench/stream_accuracy.py /tmp/vitl video.npy                    # 帧 [T, H, W, 3]，8 位，每秒约 4 帧
+duplex-infer /tmp/vitl --max-sessions 512 --kv-memory-gb 40 &          # 缓存模式：--streaming cached --kv-memory-gb 60
+python bench/stream.py http://127.0.0.1:8100 --sessions 1 16 32 40
+python bench/stream_actions.py /tmp/vjepa2 /tmp/ac original /tmp/r.npz && python bench/stream_actions.py /tmp/vjepa2 /tmp/ac ours /tmp/r.npz
 ```
 
 语音（镜像里另装 `sphn sentencepiece einops`，以及 `pip install --no-deps moshi`）：

@@ -6,6 +6,7 @@ DuplexInfer：面向全双工模型的推理框架，旨在让模型在同一会
 - 可随时打断，上下文只保留用户真正听到的部分
 - 模型说话时可插话，输出不停
 - 原生双工语音模型 Moshi：同时听和说，多人合批，兼容官方客户端的协议
+- V-JEPA 2：看视频流，持续输出潜变量、预测和动作推演
 - 兼容 OpenAI 的 `/v1/chat/completions` 与 `/v1/completions`：停止串、logprobs、`n`、JSON Schema / 正则 / EBNF 约束
 - DeepSeek（V2、V3、R1 及其蒸馏版）、Qwen2、Qwen3、Llama、MiMo；多卡、多机张量并行，专家并行；预填充与解码分离，可跨机；Prometheus 指标
 - 投机解码（历史文本、模型自带的 MTP 层或 EAGLE-3）、按请求选择的 LoRA、AWQ、GPTQ 与 DeepSeek-V3 的 FP8 权重
@@ -73,6 +74,26 @@ async with DuplexClient(policy="interrupt") as c:
 
 `policy` 决定模型说话时新输入的含义：`interrupt` 立即打断；`inject` 在提交时插入，输出不停；`queue` 等说完再答。
 
+## OpenAI Realtime 协议 `/v1/realtime`
+
+现成的客户端把地址改过来就能用，两类模型都支持：
+
+```python
+client = openai.AsyncOpenAI(base_url="http://127.0.0.1:8100/v1", api_key="...")
+async with client.realtime.connect(model="deepseek") as c:
+    await c.session.update(session={"type": "realtime", "instructions": "简短回答", "output_modalities": ["text"]})
+    await c.conversation.item.create(item={"type": "message", "role": "user", "content": [{"type": "input_text", "text": "你好"}]})
+    await c.response.create()
+    async for event in c: ...
+```
+
+- **DeepSeek 等对话模型**：只有文字。回答途中可以继续创建用户消息，不会打断；`response.cancel` 停止回答。
+  要边说边预填充、随时打断并只保留听到的部分，用上面的 `/v1/duplex`，标准协议表达不了。
+- **Moshi、PersonaPlex**：双向都是 24 kHz 的 `audio/pcm`，用 `input_audio_buffer.append` 一直发。模型没有轮次，整个会话是一个 response，
+  所以 `commit`、`response.create`、`response.cancel` 和轮次检测都不适用。音色用 `audio.output.voice`，采样参数放在 `session.sglang.sampling`，字段名与 sglang-omni 相同。
+- 会改变结果而做不到的要求会返回 `error`（工具调用、对话开始后修改 `instructions`、创建助手消息等）；其他设置忽略，`session.updated` 里是实际生效的。
+- 设了 `--api-key` 时，浏览器可用子协议 `openai-insecure-api-key.KEY` 传递。
+
 ## 语音 `/v1/voice`
 
 模型目录里是 Moshi（如 `kyutai/moshiko-pytorch-bf16`）时，服务器自动改为语音服务：
@@ -94,6 +115,16 @@ from duplex_infer.client import VoiceClient
 async with VoiceClient(seed=1) as c:
     await c.hear(microphone_bytes)      # 一直发
     speech_or_text = await c.recv()     # 同时一直收
+```
+
+## 视频流 `/v1/sessions`
+
+模型目录里是 V-JEPA 2 时，服务器自动改为视频流服务：一边收帧，一边输出潜变量、对后续的预测、分类或机器人动作的推演。
+协议、选项与内部结构见 [docs/streams.md](docs/streams.md)。
+
+```bash
+duplex-infer /models/vjepa2-vitl --max-sessions 64        # 默认与原模型结果一致；--streaming cached 更快，但只是近似
+duplex-infer DeterministicTestBackend --device cpu        # 没有模型，只用来熟悉协议
 ```
 
 ## 测试

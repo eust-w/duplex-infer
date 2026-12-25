@@ -26,6 +26,7 @@ from aiohttp import WSMsgType, web
 from .mimi import FRAME, RATE
 from .moshi import TOP_K, FrameGraphs, Moshi, MoshiConfig, Prompt, VoiceSample, find
 from .ops import download
+from .realtime import VoiceTalk
 from .server import EngineClient, Front
 from .wire import drain, dumps
 
@@ -363,6 +364,22 @@ class Pieces:
         return self.model.id_to_piece(token).replace("\u2581", " ")
 
 
+class _Call:
+    """A session in the engine, seen from a connection."""
+
+    def __init__(self, server: "VoiceServer", put):
+        self.server, self.put, self.sid, self.started = server, put, f"vx_{uuid.uuid4().hex}", False
+
+    def start(self, voice: Voice) -> None:
+        words = self.server.text.role(voice.instructions)
+        self.started = True
+        self.server.engine.start_session(self.sid, self.put, voice, words)
+
+    def sound(self, samples) -> None:
+        if len(samples):
+            self.server.engine.send(("sound", self.sid, samples))
+
+
 class VoiceServer(Front):
     def __init__(self, path: str, cfg: VoiceConfig, api_key: str | None = None):
         super().__init__(path, EngineClient(path, cfg, main=voice_main, daemon=True), api_key)
@@ -370,27 +387,34 @@ class VoiceServer(Front):
         self.text, self.lag = Pieces(find(path)[2]), max(MoshiConfig.read(path).delays)
 
     def routes(self) -> list:
-        return [web.get("/v1/voice", self.voice), web.get("/api/chat", self.original)]
+        return [web.get("/v1/voice", self.voice), web.get("/v1/realtime", self.realtime), web.get("/api/chat", self.original)]
 
     async def prometheus(self, _):
         flat = await self.engine.stats()
         flat |= {f"wait_ms_{k}": v for k, v in flat.pop("wait_ms").items()}
         return web.Response(text="".join(f"duplex_voice_{k} {v}\n" for k, v in flat.items()))
 
-    async def _talk(self, request, read, write, begin):
-        """Runs a session. read(message) returns samples; write(frame) and begin(message) return what to send."""
+    async def _talk(self, request, make):
+        """Runs a session. make(call) returns what handles the messages that come in, returning answers to them; what
+        turns a frame into messages; what turns an exception into messages; and the first messages."""
         if self.count >= self.max_sessions:  # before the handshake, where load balancers and clients can see it
             return web.json_response({"error": {"message": "all sessions are taken, try again later"}}, status=503, headers={"Retry-After": "5"})
         self.count += 1
         try:
-            return await self._talk_now(request, read, write, begin)
+            return await self._talk_now(request, make)
         finally:
             self.count -= 1
 
-    async def _talk_now(self, request, read, write, begin):
-        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 2**20)
+    async def _talk_now(self, request, make):
+        ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 2**20, protocols=("realtime",))
         await ws.prepare(request)
-        sid, outbox, opened = f"vx_{uuid.uuid4().hex}", asyncio.Queue(), False
+        outbox: asyncio.Queue = asyncio.Queue()
+        call = _Call(self, outbox.put_nowait)
+        receive, write, refuse, first = make(call)
+
+        def put(messages) -> None:
+            for m in messages:
+                outbox.put_nowait(m)
 
         async def writer():
             while True:
@@ -401,12 +425,9 @@ class VoiceServer(Front):
                         await ws.close(code=1008, message=frame.error.encode()[:120])
                         return
 
+        put(first)
         writing = asyncio.create_task(writer())
         try:
-            if begin is None:
-                voice, opened = Voice(), True
-                self.engine.start_session(sid, outbox.put_nowait, voice)
-                outbox.put_nowait(b"\x00")
             while True:
                 try:
                     msg = await ws.receive(timeout=IDLE)
@@ -416,23 +437,13 @@ class VoiceServer(Front):
                 if msg.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
                     break
                 try:
-                    if msg.type == WSMsgType.TEXT and begin and not opened:
-                        voice, opened = begin(json.loads(msg.data)), True
-                        self.engine.start_session(sid, outbox.put_nowait, voice, self.text.role(voice.instructions))
-                        outbox.put_nowait({"type": "session.created", "session_id": sid, "sample_rate": RATE,
-                                           "frame_samples": FRAME, "lag_frames": self.lag})
-                    elif msg.type == WSMsgType.BINARY and opened:
-                        sound = read(msg.data)
-                        if len(sound):
-                            self.engine.send(("sound", sid, sound))
-                    else:
-                        raise ValueError("send session.create first, then 16-bit samples" if begin else "expected sound")
+                    put(receive(msg.data))
                 except (ValueError, TypeError, KeyError, AttributeError) as e:
-                    outbox.put_nowait({"type": "error", "message": str(e)})
+                    put(refuse(e, msg.data))
         finally:
             writing.cancel()
-            if opened:
-                self.engine.close(sid)
+            if call.started:
+                self.engine.close(call.sid)
         return ws
 
     async def voice(self, request):
@@ -440,17 +451,21 @@ class VoiceServer(Front):
         both ways, and from here also {"type": "text", "text", "frame"} as the words are spoken."""
         rest, count = b"", itertools.count()
 
-        def begin(m):
-            if m.pop("type", None) != "session.create":
-                raise ValueError("send session.create first")
-            return Voice(**m)
+        def make(call):
+            def receive(data):
+                nonlocal rest
+                if isinstance(data, bytes) and call.started:
+                    data = rest + data
+                    whole = len(data) // 2 * 2
+                    rest = data[whole:]
+                    call.sound(np.frombuffer(data[:whole], "<i2"))
+                    return []
+                if isinstance(data, bytes) or call.started or (m := json.loads(data)).pop("type", None) != "session.create":
+                    raise ValueError("send session.create first, then 16-bit samples")
+                call.start(Voice(**m))
+                return [{"type": "session.created", "session_id": call.sid, "sample_rate": RATE, "frame_samples": FRAME, "lag_frames": self.lag}]
 
-        def read(data):
-            nonlocal rest
-            data = rest + data
-            whole = len(data) // 2 * 2
-            rest = data[whole:]
-            return np.frombuffer(data[:whole], "<i2")
+            return receive, write, lambda e, _: [{"type": "error", "message": str(e)}], []
 
         def write(frame):
             if frame.error:
@@ -460,7 +475,15 @@ class VoiceServer(Front):
             i, text = next(count), self.text(frame.text)
             return [frame.sound] + ([{"type": "text", "text": text, "frame": i}] if text else [])
 
-        return await self._talk(request, read, write, begin)
+        return await self._talk(request, make)
+
+    async def realtime(self, request):
+        """See realtime.py."""
+        def make(call):
+            talk = VoiceTalk(call, Voice, self.text, self.model_name)
+            return talk.receive, talk.write, talk.refuse, talk.begin()
+
+        return await self._talk(request, make)
 
     async def original(self, request):
         """The protocol of the original server, for its clients: Opus both ways."""
@@ -470,10 +493,14 @@ class VoiceServer(Front):
             return web.json_response({"error": {"message": "pip install sphn for this protocol"}}, status=501)
         reader, writer = sphn.OpusStreamReader(RATE), sphn.OpusStreamWriter(RATE)
 
-        def read(data):
-            if data[:1] != b"\x01":
-                return np.zeros(0, np.int16)
-            return (np.clip(reader.append_bytes(data[1:]), -1, 1) * 32767).astype(np.int16)
+        def make(call):
+            def receive(data):
+                if isinstance(data, bytes) and data[:1] == b"\x01":
+                    call.sound((np.clip(reader.append_bytes(data[1:]), -1, 1) * 32767).astype(np.int16))
+                return []
+
+            call.start(Voice())
+            return receive, write, lambda *_: [], [b"\x00"]
 
         def write(frame):
             if frame.sound is None:
@@ -481,4 +508,4 @@ class VoiceServer(Front):
             data, text = writer.append_pcm(np.frombuffer(frame.sound, np.int16).astype(np.float32) / 32768), self.text(frame.text)
             return [b"\x01" + data] * bool(data) + [b"\x02" + text.encode()] * bool(text)
 
-        return await self._talk(request, read, write, None)
+        return await self._talk(request, make)
