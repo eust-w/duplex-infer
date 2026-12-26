@@ -33,9 +33,9 @@ def test_placement(world, spare):
         placement = after
 
 
-@pytest.mark.parametrize("ranks,spare", [(2, 0), (2, 2), (4, 1)])
-def test_moving_experts_changes_nothing(ranks, spare):
-    hf, e = make("deepseek-v3", tensor_parallel=ranks, expert_parallel=True, spare_experts=spare, balance_every=8)
+@pytest.mark.parametrize("family,ranks,spare", [("deepseek-v3", 2, 0), ("deepseek-v3", 2, 2), ("deepseek-v3", 4, 1), ("qwen3-moe", 2, 1)])
+def test_moving_experts_changes_nothing(family, ranks, spare):
+    hf, e = make(family, tensor_parallel=ranks, expert_parallel=True, spare_experts=spare, balance_every=8)
     model = e.runner.model
     before = {i: p for i, p in model.placements.items()}
     try:

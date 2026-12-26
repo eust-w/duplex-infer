@@ -13,7 +13,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV2Config, DeepseekV2ForCausalLM, DeepseekV3Config, DeepseekV3ForCausalLM
 from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
-from transformers import Qwen3Config, Qwen3ForCausalLM
+from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from duplex_infer import Edit, Engine, EngineConfig, SamplingParams
 from duplex_infer.engine import EngineLoop
@@ -32,6 +32,9 @@ FAMILIES = {
     "qwen2": lambda: Qwen2ForCausalLM(Qwen2Config(**KW)),
     "qwen3": lambda: Qwen3ForCausalLM(Qwen3Config(**KW, head_dim=16)),
     "qwen3-yarn": lambda: Qwen3ForCausalLM(Qwen3Config(**KW, head_dim=16, rope_parameters=dict(YARN))),
+    "qwen3-moe": lambda: Qwen3MoeForCausalLM(Qwen3MoeConfig(
+        **{**KW, "num_hidden_layers": 4}, head_dim=16, num_experts=8, num_experts_per_tok=3, moe_intermediate_size=24,
+        norm_topk_prob=True, mlp_only_layers=[1])),
     "llama3": lambda: LlamaForCausalLM(LlamaConfig(**KW, rope_parameters=dict(LLAMA3))),
     "deepseek-v2-lite": lambda: DeepseekV2ForCausalLM(DeepseekV2Config(
         **MLA, q_lora_rank=None, topk_method="greedy", routed_scaling_factor=1.0,
@@ -91,6 +94,11 @@ def drain(engine, limit=5000, until=lambda: False):
     raise AssertionError("engine did not converge")
 
 
+def host_gb(slots):
+    """Host memory for that many blocks of the qwen2 model above: 2 layers, 8 tokens, keys and values of 2 heads with 12 float64."""
+    return slots * 2 * 8 * 2 * 2 * 12 * 8 / 2**30
+
+
 def check_pool(engine):
     """Every block is free, cached, or referenced exactly as often as sessions use it."""
     pool, used = engine.pool, {}
@@ -121,11 +129,13 @@ def test_batched_generation_matches_transformers(family):
 
 @pytest.mark.parametrize("speculative,prefill_gpu", [(0, 0), (6, 0), (0, 1), (6, 1), (0, 2)])
 @pytest.mark.parametrize("seed", range(6))
-@pytest.mark.parametrize("num_blocks", [200, 14])  # roomy / constant eviction and preemption
-def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, speculative, prefill_gpu, monkeypatch):
+@pytest.mark.parametrize("num_blocks,host", [(200, 0), (14, 0), (14, 5), (14, 100)])  # roomy / constant eviction and preemption
+def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, host, speculative, prefill_gpu, monkeypatch):
     """Whatever edits happened, each token equals greedy decoding of the final log."""
-    hf, e = make(num_blocks=num_blocks, prefill_budget=24, speculative=speculative, prefill_gpu=prefill_gpu, local_prefill=4)
-    rng = random.Random(seed)
+    hf, e = make(num_blocks=num_blocks, prefill_budget=24, speculative=speculative, prefill_gpu=prefill_gpu, local_prefill=4,
+                 host_kv_gb=host_gb(host))
+    assert e.runner.host_slots == host
+    rng, ranks = random.Random(seed), random.Random(seed)
     if prefill_gpu:  # results arrive now or a few steps later, and are not on the first GPU before
         def slow(helper, deliver, blocks):
             for pool in e.runner.model.pools:
@@ -164,7 +174,7 @@ def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, speculative, prefil
         keep = rng.randrange(len(s.tokens) + 1) if rng.random() < 0.4 else None
         base = len(s.tokens) if keep is None else keep
         n = rng.randrange(1, 12) if base < 60 else 0
-        go = rng.choice([None, False, SamplingParams(max_tokens=rng.randrange(1, 12), stop_ids=stops)])
+        go = rng.choice([None, False, SamplingParams(max_tokens=rng.randrange(1, 12), stop_ids=stops, priority=ranks.randrange(3))])
         if keep == 0 and n == 0:
             n = 1
         before = list(s.tokens)
@@ -189,13 +199,14 @@ def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, speculative, prefil
         assert e.stats["delegated_tokens"] > 50
     if num_blocks == 14:
         assert e.stats["evictions"] + e.stats["preemptions"] > 0
+    assert host or not e.stats["host_hit_tokens"]
     for sid in sids:
         e.close(sid)
     check_pool(e)
     assert e.pool.available == num_blocks - 1
 
 
-@pytest.mark.parametrize("family", ["qwen2", "deepseek-v3"])
+@pytest.mark.parametrize("family", ["qwen2", "qwen3-moe", "deepseek-v3"])
 def test_two_ranks_match_transformers(family):
     hf, e = make(family, tensor_parallel=2)
     try:
@@ -238,7 +249,7 @@ def test_strangers_do_not_disturb_the_start():
     assert (first.recv(), second.recv()) == (0, 1)
 
 
-@pytest.mark.parametrize("family", ["qwen2", "deepseek-v3"])
+@pytest.mark.parametrize("family", ["qwen2", "qwen3-moe", "deepseek-v3"])
 @pytest.mark.parametrize("cfg", [dict(tensor_parallel=2), dict(prefill_gpu=1, local_prefill=4),
                                  dict(prefill_gpu=2, local_prefill=4, nodes=3, prefill_budget=20),
                                  dict(prefill_gpu=1, local_prefill=4, tensor_parallel=2),
@@ -280,6 +291,28 @@ def test_other_gpus_and_machines(cfg, family):
     for other in others:
         other.join(20)
         assert not other.is_alive()
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_idle_sessions_come_back_from_host_memory(ranks):
+    hf, e = make(num_blocks=30, tensor_parallel=ranks, host_kv_gb=host_gb(120) / ranks)
+    try:
+        logs = {str(i): [(i * 37 + j * j) % V for j in range(100)] for i in range(6)}  # two fit on the GPU
+        for sid in logs:
+            e.open(sid)
+        for turn in range(3):
+            for sid, log in logs.items():
+                more = [] if not turn else [turn, 5, 6]
+                log += more
+                e.edit(sid, Edit(append=more if turn else log, generate=SamplingParams(max_tokens=6)))
+                log += drain(e)[sid]
+                assert log[-6:] == hf_greedy(hf, log[:-6], 6)
+            read, e.stats["prefill_tokens"] = e.stats["prefill_tokens"], 0
+        assert read < 6 * 20  # the last turn: all but the new words and an incomplete block
+        assert e.stats["host_hit_tokens"] > 1000
+        check_pool(e)
+    finally:
+        e.shut_down() if ranks > 1 else None
 
 
 def test_large_moe_batch_uses_dynamic_dispatch():
@@ -353,6 +386,36 @@ def test_overflow_is_rejected_and_log_unchanged():
     e.edit("a", Edit(append=[1] * 10))
     events = e.edit("a", Edit(append=[2] * 30, generate=SamplingParams()))
     assert events[0].finish.startswith("error") and e.sessions["a"].tokens == [1] * 10
+
+
+@pytest.mark.parametrize("prefill_gpu", [0, 1])
+@pytest.mark.parametrize("priority,order", [(0, "abcd"), (5, "adbc")])
+def test_priority_goes_first(priority, order, prefill_gpu):
+    hf, e = make(num_blocks=21, prefill_gpu=prefill_gpu, local_prefill=4)  # 160 tokens
+    prompts = {sid: [(i * 31 + j * j) % V for j in range(60)] for i, sid in enumerate("abcd")}
+
+    def ask(sid, priority):
+        e.open(sid)
+        e.edit(sid, Edit(append=prompts[sid], generate=SamplingParams(max_tokens=15, priority=priority)))
+    done, got = [], {}
+
+    def run(steps):
+        for _ in range(steps):
+            if not e.has_work:
+                return
+            for ev in e.step():
+                got.setdefault(ev.sid, []).append(ev.token)
+                done.extend([ev.sid] if ev.finish else [])
+    ask("a", 0)
+    ask("b", 0)
+    run(6)
+    assert not done and got["a"] and got["b"]  # both speak, and there is no room for a third
+    ask("c", 0)
+    ask("d", priority)  # if it matters more, one of them makes way, which is b
+    run(400)
+    assert "".join(done) == order and bool(e.stats["preemptions"]) == bool(priority)
+    assert got == {sid: hf_greedy(hf, p, 15) for sid, p in prompts.items()}  # those who made way lost nothing
+    check_pool(e)
 
 
 def test_request_larger_than_memory_is_shed_not_spun():

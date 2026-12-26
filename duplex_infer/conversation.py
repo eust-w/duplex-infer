@@ -42,6 +42,15 @@ TEMPLATES = (  # the first one whose special tokens the tokenizer knows is used
 )
 
 
+def plain(content) -> str:
+    """The text of a message, which clients may also send in parts."""
+    if isinstance(content, list):
+        if any(p.get("type") != "text" for p in content):
+            raise ValueError("only text is supported in messages")
+        return "".join(p["text"] for p in content)
+    return content or ""
+
+
 class ChatFormat:
     def __init__(self, model_dir: str):
         self.tk = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
@@ -73,11 +82,11 @@ class ChatFormat:
 
     def render(self, messages: list[dict], thinking: bool = True) -> list[int]:
         ids, answered = [], False
-        if not messages or messages[0]["role"] != "system":
+        if not messages or messages[0]["role"] not in ("system", "developer"):
             ids = self.preamble("")
         for i, m in enumerate(messages):
-            text = m["content"]
-            if m["role"] == "system":
+            text = plain(m.get("content"))
+            if m["role"] in ("system", "developer"):
                 ids += self.preamble(text) if i == 0 else self.encode("".join(
                     (self.template.system[0], text, self.template.system[1])))
             elif m["role"] == "user":
@@ -96,14 +105,19 @@ class Detokenizer:
 
     WINDOW = 16  # tokens; a stream that never completes a character is not worth waiting for
 
-    def __init__(self, tk: Tokenizer):
+    def __init__(self, tk: Tokenizer, hidden: tuple[int, ...] | None = None):
+        """hidden: tokens to leave out, if not all special ones."""
         # ids[start:] is decoded together, because the text of a token depends on its left
         # neighbours; ``sent`` characters of that text are out already.
-        self.tk, self.ids, self.start, self.sent = tk, [], 0, 0
+        self.tk, self.ids, self.start, self.sent, self.hidden = tk, [], 0, 0, hidden
+
+    def _decode(self) -> str:
+        return self.tk.decode(self.ids[self.start:], skip_special_tokens=self.hidden is None)
 
     def push(self, tok: int, flush: bool = False) -> str:
-        self.ids.append(tok)
-        text = self.tk.decode(self.ids[self.start:])
+        if not self.hidden or tok not in self.hidden:
+            self.ids.append(tok)
+        text = self._decode()
         if text.endswith("\ufffd") and not flush and len(self.ids) - self.start < self.WINDOW:
             text = text[:-1]
             new, self.sent = text[self.sent:], max(self.sent, len(text))
@@ -111,7 +125,7 @@ class Detokenizer:
         new = text[self.sent:]
         if len(self.ids) - self.start > 4:  # keep some context, drop the rest
             self.start = len(self.ids) - 2
-            text = self.tk.decode(self.ids[self.start:])
+            text = self._decode()
         self.sent = len(text)
         return new
 
@@ -128,12 +142,12 @@ class Response:
 class Conversation:
     def __init__(self, fmt: ChatFormat, instructions: str = "", policy: str = "interrupt",
                  thinking: bool = False, max_tokens: int = 512, temperature: float = 0.6,
-                 top_p: float = 0.95):
+                 top_p: float = 0.95, priority: int = 0):
         if policy not in POLICIES:
             raise ValueError(f"policy must be one of {POLICIES}")
         self.fmt, self.policy, self.thinking = fmt, policy, thinking
         self.params = SamplingParams(max_tokens=int(max_tokens), temperature=float(temperature),
-                                     top_p=float(top_p), stop_ids=(fmt.eos,))
+                                     top_p=float(top_p), stop_ids=(fmt.eos,), priority=int(priority))
         self.preamble = Edit(append=fmt.preamble(instructions))
         self.text: str | None = None  # user turn currently in the log and not yet answered
         self.ids: list[int] = []  # its tokens; kept after commit so the turn can be reopened

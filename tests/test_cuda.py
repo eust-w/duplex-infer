@@ -22,6 +22,8 @@ CONFIGS = {
                         qk_nope_head_dim=32, v_head_dim=32, moe_intermediate_size=64, n_routed_experts=16,
                         num_experts_per_tok=4, n_shared_experts=1, first_k_dense_replace=1, n_group=4,
                         topk_group=2, norm_topk_prob=True, routed_scaling_factor=2.5),
+    "qwen3_moe": dict(BASE, model_type="qwen3_moe", num_key_value_heads=4, head_dim=64, moe_intermediate_size=64, num_experts=16,
+                      num_experts_per_tok=4, norm_topk_prob=True),
 }
 
 
@@ -73,6 +75,33 @@ def test_graphs_and_ranks_match_eager(family, tmp_path):
         assert sum(ranks[sid][0] == want[sid][0] for sid in want) >= len(want) - 2
 
 
+@pytest.mark.parametrize("family", CONFIGS)
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_blocks_come_back_from_host_memory(family, ranks, tmp_path):
+    if torch.cuda.device_count() < ranks:
+        pytest.skip("needs two GPUs")
+    (tmp_path / "config.json").write_text(json.dumps(CONFIGS[family]))
+    e = Engine.load(tmp_path, EngineConfig(max_len=1024, num_blocks=100, random_weights=True, tensor_parallel=ranks, host_kv_gb=1))
+    try:
+        held = {}
+        for turn in range(2):
+            for i in range(12):  # three fit on the GPU
+                sid = f"{turn}-{i}"
+                e.open(sid)
+                e.edit(sid, Edit(append=[(i * 37 + j * j) % 500 for j in range(480 + i)], generate=SamplingParams(max_tokens=2)))
+                while e.has_work:
+                    e.step()
+                s = e.sessions[sid]
+                if turn:
+                    assert all(torch.equal(x, y) for x, y in zip(held[i], (p[:, s.blocks[:29]] for p in e.runner.model.pools)))
+                else:
+                    held[i] = [p[:, s.blocks[:29]].clone() for p in e.runner.model.pools]
+                e.close(sid)
+        assert e.stats["host_hit_tokens"] >= 12 * 29 * 16 and held[0][0].any()
+    finally:
+        e.shut_down()
+
+
 @pytest.mark.parametrize("kv_heads", [8, 32])
 def test_wide_attention(kv_heads, tmp_path):
     """The attention kernels need more scratch space than for the small models above."""
@@ -91,6 +120,8 @@ def test_features_match_eager(feature, family, tmp_path, monkeypatch):
         pytest.skip("needs two GPUs")
     config = dict(CONFIGS[family])
     if feature == "mtp":
+        if family == "qwen3_moe":
+            pytest.skip("has no such layer")
         config |= {"num_nextn_predict_layers": 1, "model_type": config["model_type"].replace("qwen2", "mimo")}
     (tmp_path / "config.json").write_text(json.dumps(config))
     kw = {"quantize": True} if feature == "quantize" else {"speculative": 8} if feature in ("speculative", "mtp") else {}
@@ -116,7 +147,7 @@ def test_features_match_eager(feature, family, tmp_path, monkeypatch):
         shapes, r = RandomWeights(read_config(tmp_path)), 4
         tensors = {}
         for i in range(shapes.cfg.num_layers):
-            names = ("q_proj", "k_proj", "v_proj") if family == "qwen2" else ("q_a_proj", "q_b_proj", "kv_b_proj")
+            names = ("q_proj", "k_proj", "v_proj") if family != "deepseek_v3" else ("q_a_proj", "q_b_proj", "kv_b_proj")
             for name in [f"self_attn.{x}" for x in names] + ["self_attn.o_proj"]:
                 out, size = shapes.get(f"model.layers.{i}.{name}.weight").shape
                 key = f"base_model.model.model.layers.{i}.{name}.lora_"
@@ -156,10 +187,30 @@ def test_int4_product(n, keep, shape):
     assert (got.float() - want).norm() < 0.01 * want.norm()
 
 
+@pytest.mark.parametrize("n,k,E,BM", [(2, 3, 5, 16), (16, 8, 128, 16), (64, 8, 100, 16), (512, 8, 160, 64), (511, 8, 3, 64)])
+def test_pairs_are_grouped_by_expert(n, k, E, BM):
+    from duplex_infer.moe import _blocks, _sorted_blocks, choose
+
+    torch.manual_seed(n)
+    logits = torch.randn(n, E, device="cuda") * 3
+    if k <= E:
+        for norm in (False, True):
+            got, want = choose(logits, k, norm, 1.5), Portable.choose(None, logits, k, norm, 1.5)
+            order = [x[1].argsort(-1) for x in (got, want)]
+            assert torch.equal(got[1].gather(1, order[0]), want[1].gather(1, order[1]))
+            assert torch.allclose(got[0].gather(1, order[0]), want[0].gather(1, order[1]), rtol=1e-5)
+    idx = torch.randint(0, E + 1, (n * k,), device="cuda")  # E is elsewhere
+    found = []
+    for pairs, experts in (_blocks(idx, E, BM), _sorted_blocks(idx, E + 1, BM)):
+        found.append({(e, tuple(p)) for e, p in zip(experts.tolist(), pairs.view(-1, BM).tolist()) if e < E})
+    assert found[0] == found[1]
+    assert sorted(i for _, p in found[0] for i in p if i >= 0) == (idx < E).nonzero()[:, 0].tolist()
+
+
 @pytest.mark.parametrize("kind,elsewhere,adapted", [
     ("bf16", False, False), ("bf16", True, False), ("bf16", True, True), ("fp8", False, False),
     ("fp8", True, True), ("int4", False, False), ("int4", True, True)])
-@pytest.mark.parametrize("n,k,E", [(1, 6, 64), (5, 3, 4), (64, 6, 64), (700, 8, 32)])
+@pytest.mark.parametrize("n,k,E", [(1, 6, 64), (5, 3, 4), (64, 6, 64), (200, 8, 100), (700, 8, 32)])
 def test_fused_experts_match_torch(n, k, E, kind, elsewhere, adapted):
     from duplex_infer.moe import fused_experts
 
@@ -202,7 +253,7 @@ def test_flashinfer_matches_torch(family):
         assert model.ops.graphs
         if portable:
             model.ops.__class__ = Portable
-            for name in ("experts", "moe_graph_limit"):
+            for name in ("choose", "experts", "moe_graph_limit"):
                 vars(model.ops).pop(name, None)
             model.ops._rope_table(*model.ops.table.chunk(2, -1))
         runner = Runner(model, 8, cuda_graphs=not portable)

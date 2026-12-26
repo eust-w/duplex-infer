@@ -193,7 +193,7 @@ class Front:
 class Server(Front):
     def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None):
         super().__init__(model_dir, EngineClient(model_dir, cfg), api_key)
-        self.fmt = ChatFormat(model_dir)
+        self.model_dir, self.fmt = model_dir, ChatFormat(model_dir)
         self.max_len, self.lora = cfg.max_len, cfg.lora
         self.metrics = Metrics()
         self.completions = Completions(self)
@@ -325,6 +325,7 @@ def main() -> None:
     p.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], help="bfloat16 by default, and float16 for V-JEPA 2, whose latents suffer from less precision")
     p.add_argument("--max-len", type=int, default=8192)
     p.add_argument("--kv-memory-gb", type=float, default=8.0)
+    p.add_argument("--host-kv-gb", type=float, default=0.0, metavar="GB", help="host memory, per GPU, for keys that no longer fit on it")
     p.add_argument("--max-batch", type=int, default=128)
     p.add_argument("--prefill-budget", type=int, default=2048)
     p.add_argument("--tensor-parallel", type=int, default=1, help="number of GPUs, on all machines together; those for prefill come on top")
@@ -382,7 +383,7 @@ def main() -> None:
         voice = VoiceConfig(max_sessions=a.max_sessions, kv_memory_gb=a.kv_memory_gb, device=a.device, dtype=getattr(torch, a.dtype),
                             context=int(a.look_back * 12.5) if a.look_back else None, cuda_graphs=not a.no_cuda_graphs, voices=a.voices)
         return web.run_app(VoiceServer(a.model, voice, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
-    cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, max_batch=a.max_batch,
+    cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, host_kv_gb=a.host_kv_gb, max_batch=a.max_batch,
                        prefill_budget=a.prefill_budget, device=a.device, dtype=getattr(torch, a.dtype),
                        tensor_parallel=a.tensor_parallel, expert_parallel=a.expert_parallel, spare_experts=a.balance_experts, prefill_gpu=max(1, a.nodes - a.answer_nodes) if a.prefill_gpu < 0 else a.prefill_gpu,
                        prefill_size=a.prefill_size, answer_nodes=a.answer_nodes, nodes=a.nodes,

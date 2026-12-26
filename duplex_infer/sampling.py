@@ -1,6 +1,7 @@
 """Token selection: penalties, grammar masks, truncated sampling, log-probabilities."""
 from __future__ import annotations
 
+import functools
 import math
 import random
 from collections import Counter
@@ -36,7 +37,8 @@ class SamplingParams:
     stop_ids: tuple[int, ...] = ()
     ignore_eos: bool = False
     logprobs: int | None = None  # number of alternatives to report; None = no logprobs
-    grammar: tuple[str, str] | None = None  # (json | json_schema | regex | ebnf, source)
+    grammar: tuple[str, str] | None = None  # (json | json_schema | call | regex | ebnf, source)
+    priority: int = 0  # higher goes first, and may take the memory of lower ones
 
     def __post_init__(self):
         ok = (self.max_tokens >= 1 and self.temperature >= 0 and 0 < self.top_p <= 1 and self.top_k >= 0
@@ -79,6 +81,7 @@ class Grammars:
         kind, source = grammar
         compilers = {"json": lambda _: self.compiler.compile_builtin_json_grammar(),
                      "json_schema": self.compiler.compile_json_schema,
+                     "call": functools.partial(self.compiler.compile_json_schema, any_whitespace=False),
                      "regex": self.compiler.compile_regex, "ebnf": self.compiler.compile_grammar}
         if kind not in compilers:
             raise ValueError(f"unknown grammar kind {kind!r}")

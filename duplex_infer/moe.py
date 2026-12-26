@@ -1,4 +1,5 @@
-"""Mixture-of-experts kernels in Triton: every (token, expert) pair in two launches per layer.
+"""Mixture-of-experts kernels in Triton: every (token, expert) pair in two launches per layer, after one
+that chooses the experts and two that group the pairs. In small steps each launch counts.
 
 Pairs are grouped by expert into blocks of BM rows. A block belongs to one expert, so its product
 is an ordinary matrix multiplication; blocks are never full of padding, and their number has a
@@ -130,9 +131,77 @@ def _one_per_block(K: int, BM: int, device):
     return pairs.reshape(-1)
 
 
+@triton.jit
+def _choose(logits, gain, idx, E, factor, K: tl.constexpr, NORM: tl.constexpr, P: tl.constexpr):
+    """The K most likely experts of a token, and their probabilities."""
+    row, at = tl.program_id(0), tl.arange(0, P)
+    x = tl.load(logits + row * E + at, mask=at < E, other=float("-inf"))
+    p = tl.exp(x - tl.max(x, 0))
+    p = p / tl.sum(p, 0)
+    total, left = 0.0, p
+    for i in tl.static_range(K):
+        most, which = tl.max(left, 0, return_indices=True)
+        tl.store(idx + row * K + i, which.to(tl.int64))
+        total += most
+        left = tl.where(at == which, -1.0, left)
+    scale = factor / (total + 1e-20) if NORM else factor
+    left = p
+    for i in tl.static_range(K):
+        most, which = tl.max(left, 0, return_indices=True)
+        tl.store(gain + row * K + i, most * scale)
+        left = tl.where(at == which, -1.0, left)
+
+
+def choose(logits, k: int, norm: bool, factor: float):
+    """See TorchOps.choose."""
+    n, E = logits.shape
+    gain, idx = logits.new_empty(n, k), torch.empty(n, k, dtype=torch.int64, device=logits.device)
+    _choose[(n,)](logits, gain, idx, E, float(factor), K=k, NORM=norm, P=triton.next_power_of_2(E), num_warps=1)
+    return gain, idx
+
+
+@triton.jit
+def _count(idx, count, n, P: tl.constexpr):
+    """How many of the n pairs an expert has."""
+    e, at = tl.program_id(0), tl.arange(0, P)
+    tl.store(count + e, tl.sum((tl.load(idx + at, mask=at < n, other=-1) == e).to(tl.int32), 0))
+
+
+@triton.jit
+def _lay(idx, count, pairs, experts, n, E, BM: tl.constexpr, P: tl.constexpr, Q: tl.constexpr):
+    """Fills one block."""
+    block, each = tl.program_id(0), tl.arange(0, Q)
+    blocks = (tl.load(count + each, mask=each < E, other=0) + BM - 1) // BM
+    e = tl.sum((tl.cumsum(blocks, 0) <= block).to(tl.int32), 0)
+    if e >= E:
+        tl.store(experts + block, E)
+        return
+    tl.store(experts + block, e)
+    before = (block - tl.sum(tl.where(each < e, blocks, 0), 0)) * BM  # pairs in the expert's earlier blocks
+    at = tl.arange(0, P)
+    mine = tl.load(idx + at, mask=at < n, other=-1) == e
+    row = tl.cumsum(mine.to(tl.int32), 0) - 1 - before
+    tl.store(pairs + block * BM + row, at, mask=mine & (row >= 0) & (row < BM))
+    rows = tl.arange(0, BM)
+    tl.store(pairs + block * BM + rows, -1, mask=rows >= tl.sum(mine.to(tl.int32), 0) - before)
+
+
 def _blocks(idx, E: int, BM: int):
-    """Lays the pairs out in blocks. Returns the pair in each block row (-1: none) and the expert
-    of each block (E: block unused)."""
+    """Lays the pairs out in blocks, without those of expert E. Returns the pair in each block row (-1: none)
+    and the expert of each block (E: block unused, and its rows undefined)."""
+    n = len(idx)
+    if n > 4096:  # every block looks at all pairs, so not for many
+        return _sorted_blocks(idx, E + 1, BM)
+    P = next(p for p in (64, 256, 1024, 4096) if p >= n)  # each size is compiled
+    bound = min(n, E + n // BM)
+    count, experts, pairs = (torch.empty(m, dtype=torch.int32, device=idx.device) for m in (E, bound, bound * BM))
+    _count[(E,)](idx, count, n, P=P, num_warps=1 if P < 1024 else 4)
+    _lay[(bound,)](idx, count, pairs, experts, n, E, BM=BM, P=P, Q=triton.next_power_of_2(E), num_warps=1 if P < 1024 else 4)
+    return pairs, experts
+
+
+def _sorted_blocks(idx, E: int, BM: int):
+    """The same with common operations, which are many."""
     n = len(idx)
     chosen = torch.zeros(E, n, dtype=torch.int32, device=idx.device).scatter_(0, idx[None], 1)
     nth = chosen.cumsum(1, dtype=torch.int32)  # running count per expert gives each pair its row
@@ -158,19 +227,21 @@ def fused_experts(x, gain, idx, gate_up, down, lora=None):
     if n == 1:  # its experts are all different, so there is nothing to group
         pairs, experts = _one_per_block(K, BM, x.device), idx[0].int()
     else:
-        pairs, experts = _blocks(idx.reshape(-1), E + 1, BM)
+        pairs, experts = _blocks(idx.reshape(-1), E, BM)
     hidden, out = x.new_empty(n * K, I), x.new_zeros(n * K, H)  # nobody writes for experts elsewhere
     up_lora, down_lora = (_padded(*pair, lora[2]) for pair in lora[:2]) if lora else ((None,) * 3,) * 2
     R = [0 if a is None else a.shape[2] for a in (up_lora[0], down_lora[0])]
     packed = isinstance(down, Int4Experts)
     if packed and (gate_up.group % 64 or down.group % 64):
         raise ValueError("4-bit experts need groups of 64 inputs or a multiple")
-    size = dict(BM=BM, BN=128, BK=64, FP8=isinstance(down, Fp8), num_warps=4, num_stages=3)
+    # Wide blocks read memory faster, which limits small batches; large ones are limited by arithmetic.
+    wide, deep = (256 if BM == 16 and n > 1 and m % 256 == 0 else 128 for m in (I, H))
+    size = dict(BM=BM, BK=64, FP8=isinstance(down, Fp8), num_warps=4, num_stages=3)
     groups = [w.group if packed else 0 for w in (gate_up, down)]
     gate_up, down = ((w, None, None) if isinstance(w, torch.Tensor) else (w.q, w.scale, getattr(w, "shift", None))
                      for w in (gate_up, down))
-    _gate_up[(len(experts), triton.cdiv(I, 128))](
-        x, *gate_up, hidden, pairs, experts, *up_lora, E, K, H, I, R=R[0], GROUP=groups[0], **size)
-    _down[(len(experts), triton.cdiv(H, 128))](
-        hidden, *down, gain.reshape(-1).float(), out, pairs, experts, *down_lora, E, K, H, I, R=R[1], GROUP=groups[1], **size)
+    _gate_up[(len(experts), triton.cdiv(I, wide))](
+        x, *gate_up, hidden, pairs, experts, *up_lora, E, K, H, I, R=R[0], GROUP=groups[0], BN=wide, **size)
+    _down[(len(experts), triton.cdiv(H, deep))](
+        hidden, *down, gain.reshape(-1).float(), out, pairs, experts, *down_lora, E, K, H, I, R=R[1], GROUP=groups[1], BN=deep, **size)
     return out.view(n, K, H).sum(1)

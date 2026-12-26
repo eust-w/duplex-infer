@@ -46,7 +46,7 @@ class ModelConfig:
     @classmethod
     def from_hf(cls, c: dict) -> "ModelConfig":
         kind = c["model_type"]
-        if kind not in ("qwen2", "qwen3", "llama", "mimo", "deepseek_v2", "deepseek_v3"):
+        if kind not in ("qwen2", "qwen3", "qwen3_moe", "llama", "mimo", "deepseek_v2", "deepseek_v3"):
             raise ValueError(f"unsupported model_type {kind!r}")
         rope = dict(c.get("rope_parameters") or c.get("rope_scaling") or {})
         rope["rope_type"] = rope.get("rope_type", rope.get("type", "default"))
@@ -54,6 +54,8 @@ class ModelConfig:
             raise ValueError(f"unsupported rope scaling: {rope}")
         if c.get("use_sliding_window"):
             raise ValueError("sliding window attention is not supported")
+        if kind == "qwen3_moe":  # under the names that DeepSeek uses
+            c = {**c, "n_routed_experts": c.get("num_experts") or c.get("num_local_experts") or 0, "n_shared_experts": 0, "routed_scaling_factor": 1.0}
         mla = kind.startswith("deepseek")
         return cls(
             model_type=kind,
@@ -83,7 +85,10 @@ class ModelConfig:
         return self.model_type in ("mimo", "deepseek_v3") and bool(self.raw.get("num_nextn_predict_layers"))
 
     def is_moe(self, layer: int) -> bool:
-        return self.mla and layer >= self.raw["first_k_dense_replace"]
+        r = self.raw
+        if self.model_type == "qwen3_moe":
+            return r["n_routed_experts"] > 0 and layer not in (r.get("mlp_only_layers") or ()) and (layer + 1) % r.get("decoder_sparse_step", 1) == 0
+        return self.mla and layer >= r["first_k_dense_replace"]
 
     def kv_shapes(self, world: int = 1) -> tuple[tuple[int, int], tuple[int, int]]:
         """Per-token cache shapes (heads, dim): keys and values, or for MLA the latent vector and
@@ -145,7 +150,7 @@ class Model:
             raise ValueError(f"{stored.get('bits')}-bit {kind} weights are not supported")
         self.expert_parallel = expert_parallel and world > 1
         self.spare_experts, self.placements = spare_experts if self.expert_parallel else None, {}
-        if self.spare_experts is not None and cfg.mla and cfg.raw["n_routed_experts"] % world:
+        if self.spare_experts is not None and cfg.raw["n_routed_experts"] % world:
             raise ValueError(f"cannot balance {cfg.raw['n_routed_experts']} experts over {world} GPUs")
         moe = cfg.is_moe(cfg.num_layers - 1)
         # Nearly all weights of a mixture of experts are in the experts; only those are kept small.
@@ -266,7 +271,7 @@ class Model:
             w["qkv"] = matrix(*(get(f"{a}{x}_proj.weight", 0) for x in "qkv"))
             bias = [get(f"{a}{x}_proj.bias", 0, optional=True) for x in "qkv"]
             w["qkv_bias"] = put(*bias) if bias[0] is not None else None
-            if c.model_type == "qwen3" and i < c.num_layers:
+            if c.model_type in ("qwen3", "qwen3_moe") and i < c.num_layers:
                 w["qn"], w["kn"] = put(get(a + "q_norm.weight")), put(get(a + "k_norm.weight"))
         if not c.is_moe(i):
             w["gate_up"] = matrix(get(m + "gate_proj.weight", 0), get(m + "up_proj.weight", 0))
@@ -275,9 +280,12 @@ class Model:
         w["router"] = put(get(m + "gate.weight"), dtype=torch.float32)
         if c.model_type == "deepseek_v3":
             w["router_bias"] = put(get(m + "gate.e_score_correction_bias"), dtype=torch.float32)
-        s = m + "shared_experts."
-        w["gate_up"] = matrix(get(s + "gate_proj.weight", 0), get(s + "up_proj.weight", 0))
-        w["down"] = matrix(get(s + "down_proj.weight", 1))
+        shared = {}
+        if c.raw["n_shared_experts"]:
+            s = m + "shared_experts."
+            w["gate_up"] = matrix(get(s + "gate_proj.weight", 0), get(s + "up_proj.weight", 0))
+            w["down"] = matrix(get(s + "down_proj.weight", 1))
+            shared = {"gate_up": "shared_gate_up", "down": "shared_down"}
         n, sides, part = range(c.raw["n_routed_experts"]), (0, 1), (self.rank, self.world)
         if self.expert_parallel:  # some experts, whole, rather than a part of each
             n, sides, part = n[self.rank::self.world], (None, None), (0, 1)
@@ -304,7 +312,7 @@ class Model:
                 if not all(pairs):
                     raise ValueError("adapters that change experts have to change gate, up and down projections")
                 w["experts_lora"] = [[put(x) for x in pair] for pair in pairs]
-        return self._adapt(w, i, put, gate_up="shared_gate_up", down="shared_down")
+        return self._adapt(w, i, put, **shared)
 
     def _fp8(self, x) -> Fp8:
         if isinstance(x, Fp8):
@@ -368,7 +376,7 @@ class Model:
         attention = self._mla if self.cfg.mla else self._gqa
         h = self._reduce(self._times(attention(h, w, kv, pos, slots, attend, mask).flatten(1), w, "o", mask))
         h, x = ops.add_norm(h, x, w["norm2"], eps)
-        out = self._times(ops.glu(self._times(h, w, "gate_up", mask)), w, "down", mask)
+        out = self._times(ops.glu(self._times(h, w, "gate_up", mask)), w, "down", mask) if "down" in w else 0
         if "router" in w:
             gain, idx = self._route(h, w)
             if "experts_at" in w:
@@ -461,6 +469,9 @@ class Model:
         c = self.cfg.raw
         logits = F.linear(x.float(), w["router"])
         v3 = "router_bias" in w
+        norm = bool((v3 or self.cfg.model_type == "qwen3_moe") and c.get("norm_topk_prob"))
+        if not v3 and c.get("topk_method") != "group_limited_greedy":
+            return self.ops.choose(logits, c["num_experts_per_tok"], norm, c["routed_scaling_factor"])
         scores = logits.sigmoid() if v3 else logits.softmax(-1)
         choice = scores + w["router_bias"] if v3 else scores
         if v3 or c.get("topk_method") == "group_limited_greedy":
@@ -470,7 +481,7 @@ class Model:
             choice = groups.masked_fill(~keep[:, :, None], float("-inf")).view(len(x), -1)
         idx = choice.topk(c["num_experts_per_tok"], -1, sorted=False)[1]
         gain = scores.gather(1, idx)
-        if v3 and c.get("norm_topk_prob"):
+        if norm:
             gain = gain / (gain.sum(-1, keepdim=True) + 1e-20)
         return gain * c["routed_scaling_factor"], idx
 
@@ -655,8 +666,14 @@ def new_group(ranks=None):
 class Runner:
     """One rank's model plus its CUDA graphs. Takes CPU tensors, returns device logits."""
 
-    def __init__(self, model: Model, max_batch: int, cuda_graphs: bool, ahead: int = 0):
+    SWAP = 32  # blocks at a time, to need little memory on the GPU
+
+    def __init__(self, model: Model, max_batch: int, cuda_graphs: bool, ahead: int = 0, host_bytes: int = 0):
         self.model = model
+        pools = model.pools + (model.eagle.model.pools if model.eagle else [])
+        self.host_slots = host_bytes // sum(p[:, 0].nbytes for p in pools)
+        self.host = [(p, torch.empty(self.host_slots, len(p), *p.shape[2:], dtype=p.dtype, pin_memory=p.is_cuda))
+                     for p in pools] if self.host_slots else []
         self.graphs = StepGraphs(model, max_batch, len(model.ops.table), ahead) if cuda_graphs and model.ops.graphs else None
         self.uploaded = torch.cuda.Event() if model.device.type == "cuda" else None
         self.computed = None  # what draft() needs of the last batch
@@ -689,6 +706,27 @@ class Runner:
         logits, hidden = self.model.forward(tokens, pos, slots, ends, attend, *adapter)
         self.computed, self.features = (hidden, tokens, pos, slots, ends, attend), hidden
         return logits
+
+    @torch.inference_mode()
+    def swap(self, saves, loads) -> None:
+        """Copies blocks to and from host memory, given as pairs (block, slot). Returns at once: the
+        copies take their turn among the steps queued on the GPU."""
+        for pairs, back in ((saves, False), (loads, True)):
+            for i in range(0, len(pairs), self.SWAP):
+                blocks, slots = zip(*pairs[i:i + self.SWAP])
+                at = upload(blocks, self.model.device)
+                starts = [j for j in range(len(slots)) if not j or slots[j] != slots[j - 1] + 1]
+                runs = [(a, b, slots[a]) for a, b in zip(starts, starts[1:] + [len(slots)])]  # copied in one go
+                for pool, host in self.host:
+                    if back:
+                        part = torch.empty((len(slots), *host.shape[1:]), dtype=pool.dtype, device=pool.device)
+                        for a, b, to in runs:
+                            part[a:b].copy_(host[to:to + b - a], non_blocking=True)
+                        pool.index_copy_(1, at, part.transpose(0, 1))
+                    else:
+                        part = pool.index_select(1, at).transpose(0, 1).contiguous()
+                        for a, b, to in runs:
+                            host[to:to + b - a].copy_(part[a:b], non_blocking=True)
 
     @torch.inference_mode()
     def draft(self, following):

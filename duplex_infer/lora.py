@@ -34,7 +34,7 @@ EXPERT = re.compile(r"mlp\.experts\.\d+\.(gate|up|down)_proj")
 
 
 class Adapters:
-    def __init__(self, paths: dict[str, str], mla: bool = False):
+    def __init__(self, paths: dict[str, str], mla: bool = False, moe: bool = False):
         from safetensors.torch import load_file
 
         self.matrices = MLA if mla else MATRICES
@@ -49,7 +49,7 @@ class Adapters:
             weights = {}
             for key, t in load_file(os.path.join(path, "adapter_model.safetensors")).items():
                 m = re.search(r"layers\.(\d+)\.([\w.]+)\.lora_([AB])\.(?:default\.)?weight$", key)
-                if not m or not (m[2] in allowed or mla and EXPERT.fullmatch(m[2])):
+                if not m or not (m[2] in allowed or moe and EXPERT.fullmatch(m[2])):
                     raise ValueError(f"adapter {name} changes {key}, which is not supported")
                 weights[int(m[1]), m[2], m[3]] = t.float() * (scale if m[3] == "B" else 1)
             self.weights.append(weights)

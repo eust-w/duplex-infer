@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import torch
 
 from .eagle import Pace, read_draft_config
-from .kv import BlockPool, chain_hash
+from .kv import BlockPool, HostCache, chain_hash
 from .model import Model, Runner, read_config
 from .ops import download, upload
 from .parallel import ParallelRunner, Prefiller, RemotePrefiller, apart, close, load
@@ -30,6 +30,7 @@ class EngineConfig:
     block_size: int = 16
     num_blocks: int | None = None  # default: derived from kv_memory_gb
     kv_memory_gb: float = 8.0  # per GPU
+    host_kv_gb: float = 0.0  # host memory per GPU, for blocks that no longer fit on it
     max_batch: int = 128
     prefill_budget: int = 2048  # prefill tokens per step; bounds the stall seen by decoders...
     max_prefill: int = 8192  # ...and grows up to this when many wait
@@ -119,6 +120,11 @@ class Session:
         return self.length - self.kv_len
 
     @property
+    def order(self) -> tuple[bool, int, float]:
+        """Who goes first: those who are to answer, by priority, then whoever has waited longest."""
+        return self.params is None, -self.params.priority if self.params else 0, self.last_used
+
+    @property
     def origin(self) -> bytes:
         """Start of the hash chain. Keys computed with different adapters must never be mixed up."""
         return b"" if not self.adapter else b"adapter %d" % self.adapter
@@ -163,6 +169,8 @@ class Engine:
     def __init__(self, runner: Runner | ParallelRunner, cfg: EngineConfig, num_blocks: int):
         self.cfg, self.runner = cfg, runner
         self.pool = BlockPool(num_blocks)
+        if runner.host_slots:
+            self.pool.host = HostCache(runner.host_slots)
         self.sessions: dict[str, Session] = {}
         self.stats = Counter()
         self.flight: Flight | None = None
@@ -320,18 +328,42 @@ class Engine:
             self.pool.release(b)
         s.blocks, s.hashes, s.kv_len, s.mirrored = [], [], 0, {}
 
-    def _match_prefix(self, s: Session) -> None:
-        bs, h = self.cfg.block_size, s.origin
-        while (len(s.blocks) + 1) * bs < len(s.tokens):  # keep >= 1 token to compute
-            i = len(s.blocks) * bs
+    def _match_prefix(self, s: Session, protected: set[str]) -> None:
+        bs, h, host = self.cfg.block_size, s.origin, self.pool.host
+        found = []  # hashes, and their blocks unless they are in host memory
+        while (len(found) + 1) * bs < len(s.tokens):  # keep >= 1 token to compute
+            i = len(found) * bs
             h = chain_hash(h, s.tokens[i:i + bs])
             b = self.pool.acquire(h)
-            if b is None:
+            if b is None and not (host and host.hold(h)):
                 break
+            found.append((h, b))
+        away = [i for i, (_, b) in enumerate(found) if b is None]
+        if away and not self._make_room(s, len(away), protected) and len(away) > self.pool.available:
+            cut = away[self.pool.available]  # as far as there is room
+            for h, b in reversed(found[cut:]):
+                host.release(h) if b is None else self.pool.release(b)
+            del found[cut:]
+            s.parked = s.parked and not found
+        for h, b in found:
+            if b is None:
+                b = self.pool.alloc()
+                host.load(h, b)
+                self.pool.publish(b, h)
+                self.stats["host_hit_tokens"] += bs
             s.blocks.append(b)
             s.hashes.append(h)
         s.kv_len = len(s.blocks) * bs
         self.stats["prefix_hit_tokens"] += s.kv_len
+
+    def _swap(self) -> None:
+        """Makes the copies to and from host memory that were decided on. Has to come before whatever
+        writes to the blocks given out since, and before whatever reads those brought back."""
+        if self.pool.host:
+            saves, loads = self.pool.host.take()
+            if saves or loads:
+                self.runner.swap(saves, loads)
+                self.stats["host_saved_blocks"] += len(saves)
 
     def _advance(self, s: Session, n: int) -> None:
         s.kv_len += n
@@ -347,8 +379,16 @@ class Engine:
             self.pool.publish(s.blocks[i], h)
 
     def _reserve(self, s: Session, upto: int, protected: set[str]) -> bool:
-        """Grow s to hold ``upto`` tokens. Only responding sessions may reclaim others' KV."""
+        """Grow s to hold ``upto`` tokens."""
         need = -(-upto // self.cfg.block_size) - len(s.blocks)
+        if not self._make_room(s, need, protected):
+            return False
+        for _ in range(need):
+            s.blocks.append(self.pool.alloc())
+        return True
+
+    def _make_room(self, s: Session, need: int, protected: set[str]) -> bool:
+        """Have that many blocks available for s. Only responding sessions may reclaim others' KV."""
         while need > self.pool.available:
             if not s.params:
                 s.parked = True
@@ -359,16 +399,14 @@ class Engine:
             if idle:
                 victim = min(idle, key=lambda v: v.last_used)
             elif victims:
-                victim = max(victims, key=lambda v: v.last_used)
-                if victim.last_used <= s.last_used:
-                    return False  # only ever preempt younger work, so the oldest progresses
+                victim = max(victims, key=lambda v: v.order)
+                if victim.order <= s.order:
+                    return False  # only ever preempt what comes later, so the first progresses
             else:
                 return False
             self._drop_kv(victim)
             victim.parked = not victim.params
             self.stats["evictions" if idle else "preemptions"] += 1
-        for _ in range(need):
-            s.blocks.append(self.pool.alloc())
         return True
 
     # ---- data plane ----------------------------------------------------------------------
@@ -419,7 +457,7 @@ class Engine:
         """Have the idle prefill GPUs read the longest waiting inputs."""
         waiting = [s for s in self.sessions.values() if s.runnable and not s.flying and s.away is None
                    and s.pending > self.cfg.local_prefill]
-        waiting.sort(key=lambda s: (s.params is None, s.last_used))
+        waiting.sort(key=lambda s: s.order)
         idle = [i for i in range(len(self.prefillers)) if i not in self.away]
         # Whoever starts takes a fair share, rather than all there is.
         share = min(self.cfg.max_prefill, max(self.cfg.prefill_budget, -(-sum(s.pending for s in waiting) // len(idle))))
@@ -433,7 +471,7 @@ class Engine:
             if s.away is not None:
                 continue
             if s.kv_len == 0:
-                self._match_prefix(s)
+                self._match_prefix(s, protected)
             n = min(s.pending, budget)
             if not n or not s.runnable or not self._reserve(s, s.kv_len + n, protected):
                 continue
@@ -442,6 +480,7 @@ class Engine:
             budget -= n
         if not batch:
             return
+        self._swap()
         bs, helper = self.cfg.block_size, self.prefillers[i]
         stale = {b for s, _ in batch for b in s.blocks[s.mirrored.get(i, 0) // bs:-(-s.kv_len // bs)]}
         fresh = [b for s, n in batch for b in s.blocks[s.kv_len // bs:-(-(s.kv_len + n) // bs)]]
@@ -485,34 +524,34 @@ class Engine:
             if not s.runnable:
                 continue
             if s.kv_len == 0:
-                self._match_prefix(s)
+                self._match_prefix(s, set())
             if self.prefillers and s.pending > cfg.local_prefill:
                 continue
             (decode if s.params and s.pending == 1 else prefill).append(s)
-        decode.sort(key=lambda s: s.last_used)
-        prefill.sort(key=lambda s: (s.params is None, s.last_used))  # committed before eager
+        # With equal priority those who already speak come first. A more important newcomer has to come
+        # before them, or else it would find all memory taken by this very step, every time.
+        line = [(s.order[:2], reading, s.last_used, s) for reading, group in enumerate((decode, prefill)) for s in group]
+        line.sort(key=lambda x: x[:3])
 
         protected: set[str] = set()
-        batch: list[tuple[Session, int]] = []
+        batches: tuple[list, list] = [], []
         waiting = sum(s.params is not None for s in prefill)
         # Many small prefill steps would interrupt those who listen more often, and end no sooner.
         budget = cfg.prefill_budget
         if waiting * 4 >= len(decode):
             budget = max(budget, min(budget * waiting, cfg.max_prefill))
-        for group in (decode, prefill):
-            room = cfg.max_batch
-            for s in group:
-                n = 1 if group is decode else min(s.pending, budget)
-                # An earlier _reserve in this step may have taken this session's blocks.
-                if not n or not room or not s.runnable or (group is decode and s.pending != 1):
-                    continue
-                if not self._reserve(s, s.kv_len + n, protected):
-                    continue
-                protected.add(s.sid)
-                batch.append((s, n))
-                room -= 1
-                if group is prefill:
-                    budget -= n
+        for *_, reading, _, s in line:
+            n = min(s.pending, budget) if reading else 1
+            # An earlier _reserve in this step may have taken this session's blocks.
+            if not n or len(batches[reading]) == cfg.max_batch or not s.runnable or (not reading and s.pending != 1):
+                continue
+            if not self._reserve(s, s.kv_len + n, protected):
+                continue
+            protected.add(s.sid)
+            batches[reading].append((s, n))
+            if reading:
+                budget -= n
+        batch = batches[0] + batches[1]
         if cfg.speculative:
             batch = self._look_ahead(batch, protected) if cfg.draft_model else self._guess(batch, protected)
         if batch:
@@ -524,7 +563,7 @@ class Engine:
         # step in flight, wait for it first; it may free some space.
         stuck = [s for s in self.sessions.values() if s.params and s.runnable]
         if stuck and not self.flight and not self.away:
-            s = min(stuck, key=lambda s: s.last_used)
+            s = min(stuck, key=lambda s: s.order)
             self._end(s)
             self._drop_kv(s)
             self.events.append(TokenEvent(s.sid, s.tag, None, len(s.tokens), "overloaded"))
@@ -601,6 +640,7 @@ class Engine:
             more = [(s, s.kv_len - 1 + i) for s in ahead if depth[s.sid] > i]
             passes.append(tensors(([p for _, p in more], torch.int32), ([x for s, p in more for x in slots(s, [p])], torch.int64),
                                   ([b for s, p in more for b in s.blocks[:p // bs + 1]], torch.int32)))
+        self._swap()
         self.guesses = self.runner.speculate(passes, len(ahead)).flatten()
         if not ahead:
             self.guesses = None
@@ -638,6 +678,8 @@ class Engine:
     def _launch(self, batch, runner=None) -> Flight:
         """Runs a batch, on the second GPU if that is given as runner."""
         delegated, runner = runner is not None, runner or self.runner
+        if not delegated:
+            self._swap()
         follow = self.pace and not self.aim and self._follow(batch)
         logits = self._forward(batch, runner)
         # Every guessed token is a row of its own; the others have one row per session.

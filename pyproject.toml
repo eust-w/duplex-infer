@@ -19,6 +19,7 @@ dev = ["pytest", "transformers>=5", "xgrammar", "einops", "openai[realtime]", "t
 
 [project.scripts]
 duplex-infer = "duplex_infer.server:main"
+duplex-infer-router = "duplex_infer.router:main"
 
 [tool.setuptools]
 packages = ["duplex_infer"]

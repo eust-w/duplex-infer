@@ -45,7 +45,7 @@ def build_runner(model_dir: str, cfg, num_blocks: int, rank: int = 0, world: int
     if cfg.device == "cuda":
         torch.cuda.set_device(gpu)
     model = Model(model_cfg, weights, num_blocks, cfg.block_size, device, cfg.dtype, cfg.max_len, rank, world,
-                  cfg.quantize, Adapters(cfg.lora, model_cfg.mla) if cfg.lora else None,
+                  cfg.quantize, Adapters(cfg.lora, model_cfg.mla, model_cfg.is_moe(model_cfg.num_layers - 1)) if cfg.lora else None,
                   mtp=model_cfg.mtp and cfg.speculative > 0 and not cfg.draft_model, keep_unpacked=cfg.keep_unpacked,
                   expert_parallel=cfg.expert_parallel, spare_experts=cfg.spare_experts, draft_model=cfg.draft_model, group=group)
     if cfg.device == "cuda" and world > 1 and _spread(cfg) == 1 and cfg.cuda_graphs:
@@ -56,7 +56,8 @@ def build_runner(model_dir: str, cfg, num_blocks: int, rank: int = 0, world: int
         # What is left on the CPU is small copies. Spreading them over every core of the host gets
         # a container with a CPU limit throttled, which froze the engine for 10 ms per step.
         torch.set_num_threads(4)
-    return Runner(model, cfg.max_batch, cfg.cuda_graphs, cfg.speculative if cfg.draft_model else 0)
+    return Runner(model, cfg.max_batch, cfg.cuda_graphs, cfg.speculative if cfg.draft_model else 0,
+                  int(cfg.host_kv_gb * 2**30))
 
 
 def _spread(cfg) -> int:
@@ -280,6 +281,8 @@ def _worker(model_dir, cfg, num_blocks, rank, world, master, pipe) -> None:
         if isinstance(message, dict):
             if "balance" in message:
                 main.model.balance(message["balance"])
+            elif "swap" in message:
+                main.swap(*message["swap"])
             elif "op" in message:
                 helpers[message["helper"]].do(message["op"], message["blocks"])
             else:  # who the next messages are for
@@ -390,6 +393,15 @@ class ParallelRunner:
             pipe.send({"balance": layer})
         self.model.balance(layer)
 
+    @property
+    def host_slots(self) -> int:
+        return self.local.host_slots
+
+    def swap(self, saves, loads) -> None:
+        for pipe in self.pipes:
+            pipe.send({"swap": (saves, loads)})
+        self.local.swap(saves, loads)
+
     def follow(self, *inputs):
         arrays = [x.numpy() for x in inputs]
         for pipe in self.pipes:
@@ -442,7 +454,7 @@ class Prefiller(_Helper):
                  group=None):
         super().__init__(main, index)
         self.cuda, self.parts, self.done = cfg.device == "cuda", [], None
-        self.runner = build_runner(model_dir, dataclasses.replace(cfg, cuda_graphs=False), num_blocks, rank, world,
+        self.runner = build_runner(model_dir, dataclasses.replace(cfg, cuda_graphs=False, host_kv_gb=0), num_blocks, rank, world,
                                    (1 + index) * world + rank, group)
         if self.cuda:
             torch.cuda.set_device(main.device)
@@ -519,7 +531,7 @@ def _prefill_worker(model_dir: str, cfg, rank: int, gpu: int, link=None, num_blo
         num_blocks = link.recv()
     _join(cfg, rank, _total(cfg), master)
     group = new_group(list(range(first, first + world))) if world > 1 else None
-    runner = build_runner(model_dir, dataclasses.replace(cfg, cuda_graphs=False), num_blocks, here, world, gpu, group)
+    runner = build_runner(model_dir, dataclasses.replace(cfg, cuda_graphs=False, host_kv_gb=0), num_blocks, here, world, gpu, group)
     model = runner.model
     pools, device = model.pools, model.device
     base = 0 if model.cfg.mla else here * model.cfg.num_kv_heads // world

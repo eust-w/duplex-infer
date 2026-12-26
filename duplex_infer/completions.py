@@ -8,9 +8,10 @@ import uuid
 
 from aiohttp import web
 
-from .conversation import Detokenizer
+from .conversation import Detokenizer, plain
 from .engine import Edit
 from .sampling import SamplingParams
+from .tools import THINK, Calls, ChatTemplate, Forced, Reasoning, parse_tools
 from .wire import drain, dumps
 
 
@@ -48,15 +49,19 @@ def _grammar(body: dict):
 
 
 class Choice:
-    """One sampled answer. Turns engine events into (index, text, tokens so far, logprobs, finish),
-    synchronously: at thousands of tokens per second a task switch per token is what hurts."""
+    """One sampled answer. Turns engine events into (index, parts, tokens so far, logprobs, finish),
+    synchronously: at thousands of tokens per second a task switch per token is what hurts. Parts are
+    the new text or, for a chat, what is new in each field of the message."""
 
-    def __init__(self, api: "Completions", sid, index, params, stops, chat, emit):
+    def __init__(self, api: "Completions", sid, index, params, stops, chat, emit, reasoning=None, calls=None):
+        """reasoning, calls: from tools.py, to take the text apart with."""
         self.engine, self.tk, self.sid, self.index = api.engine, api.fmt.tk, sid, index
         if index:  # siblings of an n > 1 request use different but reproducible seeds
             params = SamplingParams(**{**vars(params), "seed": params.seed and params.seed + index})
         self.params, self.chat, self.emit = params, chat, emit
-        self.detok, self.stopper = Detokenizer(self.tk), StopStrings(stops) if stops else None
+        # The marks around calls may be special tokens.
+        self.detok, self.stopper = Detokenizer(self.tk, params.stop_ids if calls else None), StopStrings(stops) if stops else None
+        self.reasoning, self.calls, self.called = reasoning, calls, 0
         self.timer = api.server.metrics.timer("completions")
         self.count, self.open = 0, False
 
@@ -86,8 +91,23 @@ class Choice:
         lp = self._logprobs(ev) if ev.logprob is not None else None
         if finish:
             self.close()
-        if text or finish or lp:
-            self.emit((self.index, text, self.count, lp, finish))
+        parts = self._parts(text, bool(finish))
+        if finish == "stop" and self.called:
+            finish = "tool_calls"
+        if parts or finish or lp:
+            self.emit((self.index, parts, self.count, lp, finish))
+
+    def _parts(self, text: str, final: bool) -> dict:
+        if not self.chat:
+            return {"text": text} if text else {}
+        thought, calls = "", []
+        if self.reasoning:
+            thought, text = self.reasoning.push(text, final)
+        if self.calls:
+            text, calls = self.calls.push(text, final)
+            calls = [{"index": self.called + i, **c} for i, c in enumerate(calls)]
+            self.called += len(calls)
+        return {k: v for k, v in (("reasoning_content", thought), ("content", text), ("tool_calls", calls)) if v}
 
     def _logprobs(self, ev) -> dict:
         def name(i):
@@ -105,12 +125,12 @@ class Choice:
 class Completions:
     def __init__(self, server):
         self.server, self.fmt, self.engine = server, server.fmt, server.engine
+        self.template = ChatTemplate(server.model_dir)
 
     def _parse(self, body: dict, chat: bool):
-        grammar = _grammar(body)
+        grammar, split = _grammar(body), dict
         if chat:
-            # A constrained answer cannot contain a reasoning section, so skip it.
-            ids = self.fmt.render(body["messages"], body.get("thinking", grammar is None))
+            ids, grammar, split = self._chat(body, grammar)
         elif isinstance(body["prompt"], str):
             ids = self.fmt.bos + self.fmt.encode(body["prompt"])
         else:
@@ -133,7 +153,7 @@ class Completions:
             presence_penalty=float(body.get("presence_penalty") or 0),
             frequency_penalty=float(body.get("frequency_penalty") or 0),
             stop_ids=(self.fmt.eos,), ignore_eos=bool(body.get("ignore_eos")), logprobs=logprobs,
-            grammar=grammar)
+            grammar=grammar, priority=int(body.get("priority") or 0))
         stops = body.get("stop") or []
         stops = [stops] if isinstance(stops, str) else list(stops)
         if not all(isinstance(s, str) and s for s in stops):
@@ -141,13 +161,39 @@ class Completions:
         n = int(body.get("n") or 1)
         if not 1 <= n <= 64:
             raise ValueError("n must be between 1 and 64")
-        return ids, params, stops, n
+        return ids, params, stops, n, split
+
+    def _chat(self, body: dict, grammar):
+        """Returns the prompt, the grammar, and a function that makes what takes an answer apart."""
+        tools, known, forced = parse_tools(body)
+        if forced:
+            if grammar:
+                raise ValueError("tool_choice cannot force a call along with another constraint")
+            grammar = "call", json.dumps(forced)
+        # A constrained answer cannot contain a reasoning section, so skip it.
+        options = body.get("chat_template_kwargs") or {}
+        thinking = body.get("thinking", options.get("enable_thinking", options.get("thinking", grammar is None)))
+        messages = body["messages"]
+        if tools or any(m["role"] == "tool" or m.get("tool_calls") for m in messages):
+            messages = [{**m, "content": plain(m.get("content"))} for m in messages]
+            ids = self.fmt.encode(self.template.render(messages, tools, bool(thinking)))
+        else:
+            ids = self.fmt.render(messages, thinking)
+        split = body.get("separate_reasoning", True) and self.fmt.reasons and not grammar
+        started = split and self.fmt.tk.decode(ids[-8:], skip_special_tokens=False).rstrip().endswith(THINK)
+        single = 1 if body.get("parallel_tool_calls") is False else None
+
+        def parsers() -> dict:
+            return {"reasoning": Reasoning(started) if split else None,
+                    "calls": Forced() if forced else Calls(self.template.form, known, single) if tools else None}
+
+        return ids, grammar, parsers
 
     async def handle(self, request):
         chat = "chat" in request.path
         try:
             body = await request.json()
-            ids, params, stops, n = self._parse(body, chat)
+            ids, params, stops, n, split = self._parse(body, chat)
             adapter = self.server.adapter(body.get("model"))
         except (ValueError, TypeError, KeyError, AttributeError) as e:
             return web.json_response({"error": {"message": f"bad request: {e!r}"}}, status=400)
@@ -158,7 +204,7 @@ class Completions:
         choices = []
         try:
             for i in range(n):
-                choices.append(Choice(self, f"{rid}-{i}", i, params, stops, chat, pieces.put_nowait))
+                choices.append(Choice(self, f"{rid}-{i}", i, params, stops, chat, pieces.put_nowait, **split()))
                 choices[i].start(ids, adapter)
             respond = self._stream if stream else self._collect
             return await respond(request, head, pieces, n, len(ids), chat)
@@ -172,21 +218,29 @@ class Completions:
         return {"prompt_tokens": prompt, "completion_tokens": out, "total_tokens": prompt + out}
 
     async def _collect(self, request, head, pieces, n, prompt, chat):
-        text, counts, done = [""] * n, {}, {}
+        whole, counts, done = [{} for _ in range(n)], {}, {}
         logprobs: list[dict | None] = [None] * n
         while len(done) < n:
-            i, piece, counts[i], lp, finish = await pieces.get()
-            if piece is None:
+            i, parts, counts[i], lp, finish = await pieces.get()
+            if parts is None:
                 status = 503 if finish == "overloaded" else 400
                 return web.json_response({"error": {"message": finish}}, status=status)
-            text[i] += piece
+            for k, v in parts.items():
+                whole[i][k] = whole[i][k] + v if k in whole[i] else v
             if lp:
                 logprobs[i] = lp if logprobs[i] is None else {k: logprobs[i][k] + lp[k] for k in lp}
             if finish:
                 done[i] = finish
         return web.json_response({**head, "usage": self._usage(prompt, counts), "choices": [
-            {"index": i, **({"message": {"role": "assistant", "content": text[i]}} if chat else {"text": text[i]}),
+            {"index": i, **({"message": self._message(whole[i])} if chat else {"text": whole[i].get("text", "")}),
              "logprobs": logprobs[i], "finish_reason": done[i]} for i in range(n)]})
+
+    @staticmethod
+    def _message(parts: dict) -> dict:
+        calls = [{k: v for k, v in c.items() if k != "index"} for c in parts.get("tool_calls", ())]
+        return {"role": "assistant", "content": parts.get("content", None if calls else ""),
+                **({"reasoning_content": parts["reasoning_content"]} if "reasoning_content" in parts else {}),
+                **({"tool_calls": calls} if calls else {})}
 
     async def _stream(self, request, head, pieces, n, prompt, chat):
         res = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
@@ -196,15 +250,18 @@ class Completions:
             return b"data: " + dumps(obj) + b"\n\n"
 
         counts, left, failed = {}, n, False
+        if chat:
+            await res.write(b"".join(event({**head, "choices": [
+                {"index": i, "delta": {"role": "assistant", "content": ""}, "logprobs": None, "finish_reason": None}]}) for i in range(n)))
         while left and not failed:
             out = []
-            for i, piece, counts[i], lp, finish in await drain(pieces):
-                if piece is None:
+            for i, parts, counts[i], lp, finish in await drain(pieces):
+                if parts is None:
                     out.append(event({"error": {"message": finish}}))
                     failed = True
                     break
                 out.append(event({**head, "choices": [
-                    {"index": i, **({"delta": {"content": piece}} if chat else {"text": piece}),
+                    {"index": i, **({"delta": parts} if chat else {"text": parts.get("text", "")}),
                      "logprobs": lp, "finish_reason": finish}]}))
                 left -= bool(finish)
             if not left and not failed:

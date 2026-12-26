@@ -78,6 +78,14 @@ class TorchOps:
     # Largest batch whose expert dispatch has fixed shapes, as CUDA graphs need.
     moe_graph_limit = 16
 
+    def choose(self, logits, k: int, norm: bool, factor: float):
+        """The k most likely experts of each token: [N,k] of their probabilities, made to add up to 1 if norm
+        and times factor, and of their numbers."""
+        gain, idx = logits.softmax(-1).topk(k, -1, sorted=False)
+        if norm:
+            gain = gain / (gain.sum(-1, keepdim=True) + 1e-20)
+        return gain * factor, idx
+
     def experts(self, x, gain, idx, gate_up, down, lora=None):
         """Mixture of experts: x [N,H]; gain, idx [N,K]; gate_up [E,H,2I]; down [E,I,H]. An idx of E
         stands for an expert on another GPU, which adds nothing here. lora: the two factors for
@@ -170,11 +178,11 @@ class FlashOps(TorchOps):
 
         self.fi = flashinfer
         try:
-            from .moe import fused_experts
+            from .moe import choose, fused_experts
         except ImportError:
             pass  # without triton, larger batches of MoE models run without graphs
         else:
-            self.experts, self.moe_graph_limit = fused_experts, 1 << 30
+            self.choose, self.experts, self.moe_graph_limit = choose, fused_experts, 1 << 30
         super().__init__(*args)
         # Scratch space of the attention kernels. Batches run one after another, so they share it.
         # Enough for all but the largest graphs with many heads: see recorder().

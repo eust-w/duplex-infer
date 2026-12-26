@@ -88,7 +88,7 @@ def test_chat_completions(port):
                                                              "ignore_eos": True}) as r:
                 assert (await r.json())["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
         assert whole["usage"]["completion_tokens"] == 6 and lines[-1] == "[DONE]"
-        text = "".join(c["choices"][0]["delta"]["content"] for c in map(json.loads, lines[:-1]) if c["choices"])
+        text = "".join(c["choices"][0]["delta"].get("content", "") for c in map(json.loads, lines[:-1]) if c["choices"])
         assert text == whole["choices"][0]["message"]["content"]
         assert stats["sessions"] == 0
     asyncio.run(go())
@@ -105,7 +105,7 @@ def post(port, path, body, key=None):
 
 
 def test_openai_options(port):
-    base = {"prompt": [1, 5, 6], "temperature": 0, "ignore_eos": True, "max_tokens": 12}
+    base = {"prompt": [1, 5, 6], "temperature": 0, "ignore_eos": True, "max_tokens": 12, "priority": 3}
     _, plain = post(port, "/v1/completions", base)
     text = plain["choices"][0]["text"]
     stop = text[3:5]
@@ -122,7 +122,7 @@ def test_openai_options(port):
 
 @pytest.mark.parametrize("bad", [{"prompt": []}, {"prompt": [10**9]}, {"prompt": "x", "top_p": 7},
                                  {"prompt": "x", "stop": [""]}, {"prompt": "x", "n": 0.5},
-                                 {"prompt": "x", "regex": "(["}, {"prompt": [1] * 5000}, {}, []])
+                                 {"prompt": "x", "regex": "(["}, {"prompt": "x", "priority": "high"}, {"prompt": [1] * 5000}, {}, []])
 def test_bad_requests_get_400(port, bad):
     code, body = post(port, "/v1/completions", bad)
     assert code == 400 and body["error"]["message"]

@@ -62,7 +62,8 @@ EXPERTS = tuple(f"mlp.experts.{e}.{x}_proj" for e in (0, 1, 2, 5) for x in ("gat
 @pytest.mark.parametrize("ranks,by_expert", [(1, False), (2, False), (2, True)])
 @pytest.mark.parametrize("family,every,some", [
     ("qwen2", PROJECTIONS, PROJECTIONS[:3]), ("deepseek-v3", LATENT + EXPERTS, LATENT[1:3]),
-    ("deepseek-v2-lite", ("self_attn.q_proj", *LATENT[2:]), LATENT[2:4])])
+    ("deepseek-v2-lite", ("self_attn.q_proj", *LATENT[2:]), LATENT[2:4]),
+    ("qwen3-moe", PROJECTIONS + EXPERTS, PROJECTIONS[:3])])
 def test_adapters_share_a_batch(tmp_path, ranks, by_expert, family, every, some):
     hf, d = checkpoint(family)
     models = {None: hf, "all": make_adapter(hf, tmp_path / "all", 4, every, 1),
