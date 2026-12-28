@@ -54,7 +54,7 @@ From the end of the user's turn to the first token, in milliseconds (p50). DeepS
 | 16 | **11** | 135 | 27 | 165 | 38 |
 | 64 | **14** | 389 | 96 | 368 | 70 |
 
-- **Speech:** 32 people can talk to Moshi at once on one 80 GB A800, with 0.2% of the 80 ms frames late after four minutes of conversation.
+- **Speech:** 32 people can talk to Moshi at once on one 80 GB A800, with 0.2% of the 80 ms frames late after four minutes of conversation. On the same card SGLang-Omni 0.3.0 keeps up with one person (51 ms per frame, ours 21 ms) and falls behind from two.
 - **Plain throughput** is close to theirs. With greedy decoding it is 95% to 120% of SGLang's and 92% to 114% of vLLM's on most models we measured, and 91% to 94% of SGLang's on Qwen3-30B-A3B.
 - **Where it is behind:** speculative decoding with MTP or EAGLE-3 against vLLM, 4-bit weights at 16 requests, and the p99 gap between tokens under bursts.
 
@@ -92,7 +92,7 @@ asyncio.run(main())
 ## What it runs
 
 - **Speech to speech:** Moshi. PersonaPlex is implemented, but its real weights have not been tested.
-- **Text:** DeepSeek V2, V3 and R1, Qwen2 to Qwen3.5, Llama, Mistral, Gemma 3, GLM-4 and 4.5, gpt-oss, Kimi K2, MiniMax-M2, Phi-3 and Phi-4, MiMo. The full 671B DeepSeek models have not been run yet.
+- **Text:** DeepSeek V2, V3 and R1, Qwen2 to Qwen3.5, Llama, Mistral, Gemma 3, GLM-4 and 4.5, gpt-oss, Kimi K2, MiniMax-M2, Phi-3 and Phi-4, MiMo. DeepSeek-V3.1 with all 671B parameters runs on 16 A800s, but is slow to start answering when many people use it.
 - **Images, video and sound in, text out:** Qwen2.5-VL, Qwen3-VL, Qwen3.5, InternVL3, Gemma 3, Pixtral, LLaVA, Qwen2-Audio, Qwen2.5-Omni and Qwen3-Omni, each for the kinds of input it was trained on. The Omni models do not speak here.
 - **Video streams:** V-JEPA 2.
 - **At scale:** several GPUs and machines, prefill on GPUs of its own, KV in host memory, on disk or shared between machines, a router for several servers, LoRA, speculative decoding, AWQ, GPTQ and FP8.
