@@ -37,6 +37,7 @@ vLLM 和 SGLang 的执行单元是**请求**：输入到齐，然后输出。两
 ```
 多副本路由        router.py                 按前缀和负载选副本，转发 HTTP 与 WebSocket
 WebSocket / HTTP  server.py completions.py   独立的读、写协程
+试用网页          page.html                 单个文件，无外部依赖；边打字边发送，或用麦克风与语音模型对话
 其他接口          dialects.py scoring.py    Responses、Messages、/generate；向量、打分、重排、分类
 换权重与休眠      admin.py refresh.py       训练程序用的接口；原地改写权重，让出和取回显存
 工具与推理        tools.py                  渲染模型自带的模板；从输出里分出思考过程和函数调用
@@ -53,6 +54,7 @@ KV 块池           kv.py disk.py store.py     引用计数 + 内容哈希前缀
 猜词模型          eagle.py                   EAGLE-3 草稿层，以及按实测决定猜几个词
 原生双工语音模型  voice.py moshi.py mimi.py  按 80 毫秒一帧调度的会话；Moshi 的主干与逐帧解码；流式音频编解码
 算子              ops.py moe.py              FlashInfer / Triton 实现，及可移植的 PyTorch 实现
+编译 kernel       compiler.py               没有装 CUDA 工具包时，改用 pip 带来的 nvcc
 多卡              parallel.py                每卡一个进程，可跨机器；rank 0 调度并广播批布局；其他卡或其他机器代做预填充
 专家分布          experts.py                 按负载给专家加副本并重新分布
 ```

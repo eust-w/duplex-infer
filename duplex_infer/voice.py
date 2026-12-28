@@ -381,6 +381,8 @@ class _Call:
 
 
 class VoiceServer(Front):
+    page = "voice"
+
     def __init__(self, path: str, cfg: VoiceConfig, api_key: str | None = None):
         super().__init__(path, EngineClient(path, cfg, main=voice_main, daemon=True), api_key)
         self.max_sessions, self.count = cfg.max_sessions, 0

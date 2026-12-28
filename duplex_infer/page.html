@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>duplex-infer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232b2be8'/%3E%3Cpath d='M7 12h12' stroke='%23ffd33d' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M13 21h12' stroke='%23fff' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root { color-scheme: light; --blue: #2b2be8; --sun: #ffd33d; --ink: #15153d; --soft: #5a5b7d; --rule: #dfe0ee; --mist: #f1f2fb; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; display: flex; flex-direction: column; background: #fff; color: var(--ink); font: 17px/1.65 system-ui, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif; }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; border: 0; border-radius: 99px; padding: 10px 22px; background: var(--mist); }
+button.main { background: var(--sun); font-weight: 700; }
+button:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; padding: 16px 24px; }
+h1 { margin: 0; font-size: 18px; letter-spacing: -.01em; }
+header span { color: var(--soft); font-size: 15px; overflow-wrap: anywhere; }
+main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#problem { margin: 0 24px 12px; padding: 12px 18px; border-radius: 12px; background: #fff1d6; }
+#login { margin: 0 24px 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+input, textarea { border: 1px solid #8f90ad; border-radius: 14px; padding: 10px 16px; background: #fff; }
+
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 24px 24px; }
+#log > div { max-width: 760px; margin: 0 auto 18px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#log .me { width: fit-content; margin-right: max(0px, calc(50% - 380px)); background: var(--mist); border-radius: 18px; padding: 10px 18px; max-width: min(620px, 90%); }
+#log small { display: block; color: var(--soft); font-size: 14px; }
+#log .hint { color: var(--soft); }
+#say { padding: 14px 24px 20px; border-top: 1px solid var(--rule); }
+#say > * { max-width: 760px; margin: 0 auto; }
+#say .row { display: flex; gap: 10px; align-items: flex-end; }
+textarea { flex: 1; min-width: 0; resize: none; height: 72px; }
+#state { font-size: 14px; color: var(--soft); min-height: 24px; margin-bottom: 6px; }
+
+#voice { flex: 1; min-height: 0; margin: 0 16px 16px; border-radius: 28px; background: var(--blue); color: #fff; display: flex; flex-direction: column; padding: 24px 28px; }
+#voice :focus-visible { outline-color: #fff; }
+#voice .lane { position: relative; flex: 1; min-height: 70px; }
+#voice canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#voice .lane span { position: relative; font-weight: 600; }
+#words { height: 6.6em; overflow-y: auto; font-size: 20px; line-height: 1.5; margin: 12px 0; }
+#voice .row { display: flex; flex-wrap: wrap; gap: 12px 22px; align-items: center; }
+#voice p { margin: 0; flex: 1 1 260px; font-size: 15px; }
+#voice .main { color: var(--ink); padding: 13px 30px; }
+</style>
+</head>
+<body>
+<header><h1>duplex-infer</h1><span id="model"></span></header>
+<main>
+  <div id="problem" role="alert" hidden></div>
+  <form id="login" hidden><label for="key" data-t="key"></label><input id="key" type="password" autocomplete="off"><button data-t="enter"></button></form>
+
+  <section id="chat" hidden style="flex:1;min-height:0;display:flex;flex-direction:column">
+    <div id="log" tabindex="0" role="log" data-l="log"><div class="hint" data-t="hint"></div></div>
+    <div id="say">
+      <div id="state" role="status"></div>
+      <div class="row"><textarea id="text" data-l="type"></textarea><button id="stop" data-t="stop" disabled></button><button id="send" class="main" data-t="send"></button></div>
+    </div>
+  </section>
+
+  <section id="voice" hidden>
+    <div class="lane"><canvas id="you" aria-hidden="true"></canvas><span data-t="you"></span></div>
+    <div class="lane"><canvas id="it" aria-hidden="true"></canvas><span data-t="it"></span></div>
+    <div id="words" tabindex="0" data-l="words"></div>
+    <div class="row"><button id="talk" class="main" data-t="start"></button><p id="pace" role="status" data-t="ready"></p></div>
+  </section>
+</main>
+<script>
+const KIND = "{{kind}}", $ = id => document.getElementById(id);
+const zh = navigator.language.startsWith("zh");
+const T = Object.fromEntries(Object.entries({
+  hint: ["Type a question. The model reads it while you type, so the answer starts as soon as you press Enter. Type again while it answers, and it stops to listen.",
+         "随便问点什么。你打字时模型就在读，所以一按回车就开始回答。回答途中再打字，它会停下来听你说。"],
+  log: ["Conversation", "对话"], type: ["Your message", "你的话"], send: ["Send", "发送"], stop: ["Stop", "停止"], reading: ["Reading along as you type", "你在打字，模型已经在读"],
+  first: ["First words {} ms after Enter", "按下回车后 {} 毫秒开始回答"], cut: ["You interrupted here", "你在这里打断了它"], stopped: ["Stopped", "已停止"],
+  long: ["Reached the length limit", "到了长度上限"], gone: ["Disconnected. Reload the page to start again.", "连接断开了。刷新页面重新开始。"],
+  key: ["This server asks for its API key", "这个服务需要 API key"], enter: ["Continue", "继续"], wrong: ["That key was not accepted.", "这个 key 不对。"],
+  you: ["You", "你"], it: ["Model", "模型"], words: ["What the model says", "模型说的话"], start: ["Start talking", "开始说话"], end: ["End", "结束"],
+  ready: ["It listens and speaks at the same time, so just talk over it. Use headphones if it hears itself.", "它同时在听和说，随时可以插话。如果它听到了自己的声音，请戴上耳机。"],
+  pace: ["Each 80 ms of your speech is answered in {} ms", "你每说 80 毫秒，它在 {} 毫秒内回应"], connecting: ["Connecting", "正在连接"],
+  mic: ["The microphone could not be used: {}", "用不了麦克风：{}"],
+  secure: ["Browsers only allow the microphone on https or localhost. From another computer, forward the port first: ssh -L {}:127.0.0.1:{} YOUR_SERVER, then open http://localhost:{}/",
+           "浏览器只允许 https 或 localhost 使用麦克风。从别的电脑访问时，请先转发端口：ssh -L {}:127.0.0.1:{} 你的服务器，再打开 http://localhost:{}/"],
+  full: ["Could not start: everybody's place may be taken. Try again in a moment.", "没能开始，可能是人满了。请稍后再试。"],
+  down: ["The server does not answer.", "服务没有响应。"],
+}).map(([k, v]) => [k, v[+zh]]));
+const fill = (s, x) => s.replaceAll("{}", x);
+document.documentElement.lang = zh ? "zh-CN" : "en";
+for (const e of document.querySelectorAll("[data-t]")) e.textContent = T[e.dataset.t];
+for (const e of document.querySelectorAll("[data-l]")) e.setAttribute("aria-label", T[e.dataset.l]);
+$("chat").style.display = "none";
+
+let key = "";
+const problem = text => { $("problem").textContent = text || ""; $("problem").hidden = !text; };
+const connect = path => new WebSocket(new URL(path, location.href).href.replace(/^http/, "ws"), key ? ["realtime", "openai-insecure-api-key." + key] : []);
+
+async function begin() {
+  let r;
+  try { r = await fetch("v1/models", {headers: key ? {Authorization: "Bearer " + key} : {}}); } catch { return problem(T.down); }
+  if (r.status == 401) {
+    problem(key && T.wrong);
+    $("login").hidden = false;
+    return $("key").focus();
+  }
+  if (!r.ok) return problem(T.down);
+  problem(); $("login").hidden = true;
+  $("model").textContent = (await r.json()).data[0].id;
+  if (KIND == "voice") $("voice").hidden = false; else { $("chat").hidden = false; $("chat").style.display = "flex"; chat(); }
+}
+$("login").onsubmit = e => { e.preventDefault(); key = $("key").value.trim(); begin(); };
+
+function chat() {
+  const ws = connect("v1/duplex"), box = $("text"), answers = {};
+  let before = "", asked = "", sent = null, pressed = 0, waiting = false, now = null, timer = 0;
+  const send = m => ws.readyState == 1 && ws.send(JSON.stringify(m));
+  const add = (kind, text) => {
+    const e = document.createElement("div");
+    e.className = kind; e.textContent = text;
+    $("log").querySelector(".hint")?.remove();
+    $("log").append(e); $("log").scrollTop = 1e9;
+    return e;
+  };
+  const note = (e, text) => { const s = document.createElement("small"); s.textContent = text; e.append(s); };
+  const share = () => {
+    clearTimeout(timer); timer = 0;
+    if (waiting) { before = asked + "\n"; waiting = false; }  // it has not said anything yet: the question goes on
+    const text = before + box.value;
+    if (text != sent) { send({type: "input.update", text}); sent = text; }
+  };
+  const commit = () => {
+    if (!box.value.trim() || ws.readyState != 1) return;
+    share();
+    send({type: "input.commit"});
+    pressed = performance.now(); waiting = true; now = null;
+    add("me", box.value);
+    asked = before + box.value; before = ""; sent = null; box.value = "";
+    $("state").textContent = "";
+  };
+  ws.onopen = () => { send({type: "session.create", max_tokens: 1024}); box.focus(); };
+  ws.onclose = () => { problem(T.gone); $("send").disabled = $("stop").disabled = box.disabled = true; };
+  // While somebody types, what is there so far goes out about ten times a second.
+  box.oninput = () => { timer ||= setTimeout(share, 100); $("state").textContent = box.value ? T.reading : ""; };
+  box.onkeydown = e => { if (e.key == "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); commit(); } };
+  $("send").onclick = () => { commit(); box.focus(); };
+  $("stop").onclick = () => { send({type: "response.cancel"}); box.focus(); };
+  ws.onmessage = ({data}) => {
+    const m = JSON.parse(data), e = answers[m.response_id];
+    if (m.type == "response.created") { now = m.response_id; $("stop").disabled = false; }
+    else if (m.type == "response.delta") {
+      const log = $("log"), low = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+      if (waiting && m.response_id == now) { $("state").textContent = fill(T.first, Math.round(performance.now() - pressed)); waiting = false; }
+      (e || (answers[m.response_id] = add("it", ""))).append(m.text);
+      if (low) log.scrollTop = 1e9;
+    } else if (m.type == "response.done") {
+      if (m.response_id == now) $("stop").disabled = true;
+      if (e) { const why = {interrupted: T.cut, cancelled: T.stopped, length: T.long}[m.reason]; if (why) note(e, why); }
+      if (m.response_id == now) waiting = false;
+    } else if (m.type == "error") problem(m.message);
+  };
+}
+
+// Both run at 24 kHz, the model's rate. The microphone leaves in pieces of 20 ms; what comes back is played once
+// two frames are there, and skipped ahead when a hiccup has let more than half a second pile up.
+const WORKLET = `
+registerProcessor("mic", class extends AudioWorkletProcessor {
+  constructor() { super(); this.x = new Int16Array(480); this.n = 0; }
+  process([[x]]) {
+    for (let i = 0; i < 128; i++) {
+      this.x[this.n++] = Math.max(-1, Math.min(1, x ? x[i] : 0)) * 32767;
+      if (this.n == 480) { this.port.postMessage(this.x.slice()); this.n = 0; }
+    }
+    return true;
+  }
+});
+registerProcessor("speaker", class extends AudioWorkletProcessor {
+  constructor() { super(); this.q = []; this.at = 0; this.n = 0; this.on = false;
+    this.port.onmessage = e => { this.q.push(e.data); this.n += e.data.length; while (this.n > 12000) { this.n -= this.q.shift().length - this.at; this.at = 0; } }; }
+  process(_, [[y]]) {
+    this.on ||= this.n >= 3840;
+    for (let i = 0; this.on && i < y.length; i++) {
+      if (!this.q.length) { this.on = false; break; }
+      y[i] = this.q[0][this.at++] / 32768; this.n--;
+      if (this.at == this.q[0].length) { this.q.shift(); this.at = 0; }
+    }
+    return true;
+  }
+});`;
+
+let call = null;
+$("talk").onclick = () => call ? hangUp() : ring();
+function hangUp(why) {
+  const c = call; call = null;
+  if (!c) return;
+  c.ws?.close(); c.mic?.getTracks().forEach(t => t.stop()); c.ears?.close(); c.sound?.close();
+  $("talk").textContent = T.start; $("talk").disabled = false; $("pace").textContent = T.ready;
+  if (why) problem(why);
+}
+async function ring() {
+  problem();
+  if (!navigator.mediaDevices || !window.isSecureContext) return problem(fill(T.secure, location.port || 80));
+  const c = call = {}, load = async a => { await a.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], {type: "text/javascript"}))); return a; };
+  $("talk").disabled = true; $("pace").textContent = T.connecting; $("words").textContent = "";
+  try {
+    c.sound = new AudioContext({sampleRate: 24000});
+    c.mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+    await load(c.sound);
+    const mic = new AudioWorkletNode(c.sound, "mic"), speaker = c.speaker = new AudioWorkletNode(c.sound, "speaker", {numberOfInputs: 0, outputChannelCount: [1]});
+    c.sound.createMediaStreamSource(c.mic).connect(mic);
+    speaker.connect(c.sound.destination);
+    mic.port.onmessage = ({data}) => {
+      if (call != c) return;
+      show("you", data);
+      if (!c.lag) return;
+      c.ws.send(data); c.sent += data.length;
+      while (c.times.length < Math.floor(c.sent / 1920)) c.times.push(performance.now());
+    };
+  } catch (e) { return hangUp(fill(T.mic, e.message || e.name)); }
+  if (call != c) return;
+  c.times = []; c.sent = c.got = 0; c.waits = [];
+  const ws = c.ws = connect("v1/voice");
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send('{"type":"session.create"}');
+  ws.onclose = e => call == c && hangUp(c.lag ? e.reason || T.gone : T.full);
+  ws.onmessage = ({data}) => {
+    if (call != c) return;
+    if (typeof data == "string") {
+      const m = JSON.parse(data);
+      if (m.type == "session.created") { c.lag = m.lag_frames; $("talk").textContent = T.end; $("talk").disabled = false; $("pace").textContent = T.ready; }
+      else if (m.type == "text") { $("words").append(m.text); $("words").scrollTop = 1e9; }
+      else if (m.type == "error") hangUp(m.message);
+      return;
+    }
+    const x = new Int16Array(data);
+    c.waits.push(performance.now() - c.times[c.lag + c.got++]);
+    if (c.waits.length > 25) c.waits.shift();
+    if (c.got % 12 == 0) $("pace").textContent = fill(T.pace, Math.round([...c.waits].sort((a, b) => a - b)[c.waits.length >> 1]));
+    show("it", x); c.speaker.port.postMessage(x);
+  };
+}
+
+const loud = {you: [], it: []};
+function show(who, x) {  // one bar for each 20 ms
+  for (let i = 0; i < x.length; i += 480) { let m = 0; for (let j = i; j < i + 480; j++) m = Math.max(m, Math.abs(x[j])); loud[who].push(m / 32768); }
+  loud[who].splice(0, loud[who].length - 1000);
+}
+function draw() {
+  for (const who of call ? ["you", "it"] : []) {
+    const c = $(who), g = c.getContext("2d"), d = devicePixelRatio, w = c.width = c.clientWidth * d, h = c.height = c.clientHeight * d, x = loud[who];
+    g.fillStyle = who == "you" ? "#ffd33d" : "#fff";
+    for (let i = 0; i < x.length && i * 4 * d < w; i++) { const a = Math.max(d, Math.sqrt(x[x.length - 1 - i]) * h * .6); g.fillRect(w - (i + 1) * 4 * d, h / 2 - a / 2, 2.5 * d, a); }
+  }
+  requestAnimationFrame(draw);
+}
+if (KIND == "voice") draw();
+begin();
+</script>
+</body>
+</html>
