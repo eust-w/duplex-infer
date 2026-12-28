@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>duplex-infer：边听边答的推理引擎</title>
+<meta name="description" content="全双工大模型推理引擎。用户说话时就开始计算，说完即答，随时可打断。附与 vLLM、SGLang 的实测对比。">
+<meta name="theme-color" content="#ffffff">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%232b2be8'/%3E%3Cpath d='M7 12h12' stroke='%23ffd33d' stroke-width='5' stroke-linecap='round'/%3E%3Cpath d='M13 21h12' stroke='%23fff' stroke-width='5' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#latency">跳到实测</a>
+<header class="nav">
+  <a class="mark" href="#top">duplex-infer</a>
+  <nav aria-label="页内导航">
+    <a href="#latency">首字</a><a href="#throughput">吞吐</a><a href="#others">更多对照</a><a href="#support">支持范围</a><a href="#run">运行</a>
+  </nav>
+  <a class="code" href="https://github.com/eust-w/duplex-infer">GitHub</a>
+</header>
+
+<main id="top">
+<section class="stage" aria-label="全双工演示">
+  <div class="stage-head">
+    <h1>duplex-infer</h1>
+    <p>边听边答的推理引擎。你还在说，它已经在算；你一插话，它就停。</p>
+  </div>
+  <div class="lanes">
+    <canvas id="scope" role="img" aria-label="两条同时前进的时间线：上面是你说的话，下面是模型的回答，两者可以重叠"></canvas>
+    <span class="lane-name you">你</span><span class="lane-name it">模型</span>
+  </div>
+  <div class="stage-foot">
+    <div class="modes" role="group" aria-label="演示内容">
+      <button data-mode="text" aria-pressed="true">文字</button><button data-mode="voice" aria-pressed="false">语音</button><button data-mode="video" aria-pressed="false">视频</button>
+    </div>
+    <p id="fact" aria-live="polite"></p>
+    <div class="acts">
+      <button id="pause" class="ghost" aria-pressed="false">暂停</button>
+      <button id="talk">按住插话</button>
+    </div>
+  </div>
+</section>
+
+<section id="latency">
+  <div class="head">
+    <h2>说完到首字</h2>
+    <p>用户说完最后一个字，到模型吐出第一个字。请求式服务要等说完才开始读，所以人越多差得越远；提前发请求预热缓存，是在它们身上能做到的最好用法，也一并测了。</p>
+  </div>
+  <div class="filters">
+    <div class="seg" id="lat-model" role="group" aria-label="模型"></div>
+    <div class="seg" id="lat-n" role="group" aria-label="同时对话的人数"></div>
+    <button id="replay" class="solid">慢放</button>
+  </div>
+  <div class="race" id="race"></div>
+  <p class="note" id="lat-note"></p>
+  <details><summary>全部数据</summary><div class="scroll" id="lat-table"></div></details>
+</section>
+
+<section id="throughput">
+  <div class="head">
+    <h2>吞吐，输赢都在这</h2>
+    <p>每个点是一项测试：本项目的吞吐除以 vLLM 和 SGLang 里更快的那个。右边是赢，左边是输。灰带内相差不到 5%，与重复测量的波动相当，不算差异。</p>
+  </div>
+  <div class="strip" id="strip"></div>
+  <h3>逐项看</h3>
+  <div class="filters"><div class="seg" id="tp-model" role="group" aria-label="模型或功能"></div></div>
+  <div class="legend"><span><i class="ours"></i>本项目</span><span><i class="vllm"></i>vLLM</span><span><i class="sglang"></i>SGLang</span></div>
+  <div class="groups" id="tp"></div>
+  <p class="note" id="tp-note"></p>
+  <details><summary>全部数据</summary><div class="scroll" id="tp-table"></div></details>
+</section>
+
+<section id="others">
+  <div class="head">
+    <h2>图像、声音、视频和重启</h2>
+    <p>都是越短越好。没有 vLLM、SGLang 对应功能的，与模型的官方实现比。</p>
+  </div>
+  <div class="quad" id="quad"></div>
+</section>
+
+<section id="behind">
+  <div class="head"><h2>还不如人的地方</h2></div>
+  <dl class="behind">
+    <div><dt>同时涌入时的卡顿</dt><dd>64 个请求一起到，默认设置的间隔 p99 为 65–73 ms，SGLang 是 11 ms。我们最长停 110 ms，它停 423 ms。加 <code>--waves 1</code> 可换成 10–21 ms，代价是首字更晚。</dd></div>
+    <div><dt>猜词加速</dt><dd>用 MTP 层时为 vLLM 的 88%–94%。EAGLE-3 在 1 路和 16 路为 86%–89%。</dd></div>
+    <div><dt>4 位权重，16 路</dt><dd>为 vLLM 的约 90%，SGLang 的约 95%。</dd></div>
+    <div><dt>DeepSeek 单人使用</dt><dd>V2-Lite 和 V3 尺寸在 1 路时比 vLLM 慢 6%–8%。</dd></div>
+    <div><dt>Qwen3-30B-A3B</dt><dd>吞吐为 SGLang 的 91%–94%。</dd></div>
+    <div><dt>Qwen3.5-4B 看图</dt><dd>用时比 vLLM 多两到三成。</dd></div>
+    <div><dt>完整的 671B</dt><dd>还没有跑过。V3 的数据来自真实尺寸的前 6 层。</dd></div>
+    <div><dt>NVIDIA 以外的硬件</dt><dd>Mac 的 GPU 和 CPU 能跑，但慢得多。AMD 未实测，NPU 不支持。</dd></div>
+  </dl>
+</section>
+
+<section id="support">
+  <div class="head"><h2>支持范围</h2></div>
+  <dl class="support">
+    <div><dt>文字</dt><dd>DeepSeek V2、V3、R1 及蒸馏版，Qwen2、Qwen3、Qwen3-MoE、Qwen3-Next、Qwen3.5，gpt-oss，Kimi K2，MiniMax-M2，Llama，Mistral，Gemma 3，GLM-4、GLM-4.5，Phi-3、Phi-4，MiMo</dd></div>
+    <div><dt>图像和视频</dt><dd>Qwen2.5-VL，Qwen3-VL，Qwen3.5，InternVL3，Gemma 3，Pixtral，Mistral Small 3.1，LLaVA</dd></div>
+    <div><dt>声音</dt><dd>Moshi 原生双工语音，Qwen2-Audio，Qwen2.5-Omni，Qwen3-Omni</dd></div>
+    <div><dt>视频流</dt><dd>V-JEPA 2，V-JEPA 2-AC</dd></div>
+    <div><dt>接口</dt><dd>双工 WebSocket，OpenAI Realtime、Chat Completions、Responses，Anthropic Messages，SGLang <code>/generate</code></dd></div>
+    <div><dt>部署</dt><dd>多卡和多机张量并行，专家并行，预填充与解码分离，KV 存到主机内存、磁盘或多机共用内存，多副本路由</dd></div>
+  </dl>
+</section>
+
+<section id="run">
+  <div class="head"><h2>运行</h2><p>下载代码后，在仓库目录里执行。多张卡加 <code>--tensor-parallel N</code>。</p></div>
+  <div class="cmd"><pre id="cmd">git clone https://github.com/eust-w/duplex-infer && cd duplex-infer
+pip install -e '.[cuda,fast,structured]'
+duplex-infer /models/DeepSeek-R1-Distill-Qwen-1.5B</pre><button id="copy">复制</button></div>
+</section>
+</main>
+
+<footer>
+  <p>测试条件：NVIDIA A800-SXM4-80GB，vLLM 0.35.0，SGLang 1.0.1，2026 年 12 月 24 日至 27 日，512 token 输入、128 token 输出，三家用同一套压测脚本。多数项目只测了一次。1.5B 与 7B 用随机权重，不影响稠密模型的计算量。</p>
+  <p><a href="https://github.com/eust-w/duplex-infer/blob/main/docs/benchmark.md">完整记录与测法</a><a href="https://github.com/eust-w/duplex-infer/blob/main/docs/design.md">设计文档</a><a href="https://github.com/eust-w/duplex-infer/blob/main/LICENSE">MIT 许可</a></p>
+</footer>
+<div id="tip" role="status" hidden></div>
+<script src="data.js"></script>
+<script src="main.js"></script>
+</body>
+</html>
