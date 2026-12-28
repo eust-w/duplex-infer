@@ -12,6 +12,7 @@ import json
 import logging
 import multiprocessing as mp
 import os
+import re
 import threading
 import uuid
 
@@ -145,6 +146,7 @@ def _merge(messages: list[dict]) -> list[dict]:
 
 class Front:
     """What servers have in common, whatever the engine behind them does."""
+    page: str | None = None  # what the page for trying the model in a browser shows: chat or voice
 
     def __init__(self, model_dir: str, engine: EngineClient, api_key: str | None):
         self.model_name = os.path.basename(os.path.normpath(model_dir))
@@ -166,7 +168,7 @@ class Front:
             if self.admin and request.path in self.admin.paths:
                 if not self.admin.allows(given):
                     return web.json_response({"error": {"message": "needs the key given as --admin-key"}}, status=403)
-            elif self.api_key and request.path not in ("/health", "/healthz", "/readyz") and not hmac.compare_digest(
+            elif self.api_key and request.path not in ("/", "/health", "/healthz", "/readyz") and not hmac.compare_digest(
                     given.encode(), self.api_key.encode()):
                 return web.json_response({"error": {"message": "invalid API key"}}, status=401)
             return await handler(request)
@@ -174,6 +176,7 @@ class Front:
         app = web.Application(middlewares=[auth], client_max_size=64 * 2**20)
         app.add_routes([
             *self.routes(),
+            *([web.get("/", self.playground)] if self.page else ()),
             web.get("/v1/models", self.models),
             web.get("/health", self.health),
             web.get("/stats", self.stats),
@@ -196,6 +199,12 @@ class Front:
         log.critical("engine process died; exiting")
         os._exit(1)
 
+    async def playground(self, _):
+        """Open to everybody, as it holds nothing about the server; it asks for the API key itself."""
+        with open(os.path.join(os.path.dirname(__file__), "page.html"), encoding="utf-8") as f:
+            return web.Response(text=f.read().replace("{{kind}}", self.page), content_type="text/html", headers={
+                "X-Frame-Options": "DENY", "Cache-Control": "no-cache"})
+
     async def health(self, _):
         return web.json_response({"status": "ok"})
 
@@ -207,6 +216,8 @@ class Front:
 
 
 class Server(Front):
+    page = "chat"
+
     def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None, admin_key: str | None = None,
                  max_image_tokens: int = 4096, image_domains: tuple[str, ...] = ()):
         super().__init__(model_dir, EngineClient(model_dir, cfg), api_key)
@@ -293,7 +304,7 @@ class Server(Front):
         return ws
 
     async def duplex(self, request):
-        ws = web.WebSocketResponse(heartbeat=30)
+        ws = web.WebSocketResponse(heartbeat=30, protocols=("realtime",))  # browsers give up unless one that they offered is chosen
         await ws.prepare(request)
         sid = f"dx_{uuid.uuid4().hex}"
         outbox: asyncio.Queue = asyncio.Queue()
@@ -349,9 +360,27 @@ class Server(Front):
         return ws
 
 
+UNUSED = ["original/*", "consolidated*", "onnx/*", "figures/*", *("*." + x for x in ("bin", "pth", "pt", "gguf", "onnx", "msgpack", "h5", "ipynb", "png", "jpg"))]
+
+
+def locate(model: str) -> str:
+    """The directory of a model, which is downloaded if this names one on Hugging Face and no directory."""
+    if os.path.isdir(model):
+        return model
+    if not re.fullmatch(r"[\w-][\w.-]*/[\w-][\w.-]*", model):
+        raise SystemExit(f"{model} is no directory here, nor a name such as Qwen/Qwen3-8B on Hugging Face")
+    from huggingface_hub import snapshot_download
+
+    log.info("looking for %s on Hugging Face; what is not there yet will be downloaded", model)
+    try:
+        return snapshot_download(model, ignore_patterns=UNUSED)
+    except Exception as e:  # no such model, a license to accept, no network, a full disk
+        raise SystemExit(f"{model} is no directory here, and could not be downloaded: {e}") from None
+
+
 def main() -> None:
     p = argparse.ArgumentParser(prog="duplex-infer")
-    p.add_argument("model", help="local model directory (HF layout), or DeterministicTestBackend to try the protocol for streams without a model")
+    p.add_argument("model", help="directory with a model (HF layout) or its name on Hugging Face, such as Qwen/Qwen3-8B; or DeterministicTestBackend to try the protocol for streams without a model")
     p.add_argument("--host", default="127.0.0.1", help="use --api-key when exposing this")
     p.add_argument("--port", type=int, default=8100)
     p.add_argument("--device", help="cuda (which is also what torch calls AMD's GPUs), mps for a Mac's, cpu, or what else torch knows; the first of these by default")
@@ -395,7 +424,7 @@ def main() -> None:
     p.add_argument("--max-lora-rank", type=int, default=16, metavar="R", help="for those: the largest rank to leave room for")
     p.add_argument("--speculative", type=int, default=0, metavar="N",
                    help="guess up to N tokens per step, with the model's MTP layer or else from earlier text")
-    p.add_argument("--draft-model", metavar="DIR", help="an EAGLE-3 model that does the guessing; 3 tokens by default")
+    p.add_argument("--draft-model", metavar="MODEL", help="an EAGLE-3 model, given likewise, that does the guessing; 3 tokens by default")
     p.add_argument("--max-sessions", type=int, default=32, help="for a voice model or V-JEPA 2: people who can use it at once")
     p.add_argument("--look-back", type=float, metavar="SECONDS",
                    help="for a voice model: how far it remembers, at most and by default 240; less takes less memory")
@@ -417,9 +446,22 @@ def main() -> None:
     p.add_argument("--random-weights", action="store_true", help="for performance work")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # a line for each request while downloading
     import torch
 
     a.device = a.device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
+
+    name = os.path.basename(os.path.normpath(a.model))
+    if a.model != "DeterministicTestBackend":
+        a.model, a.draft_model = locate(a.model), a.draft_model and locate(a.draft_model)
+
+    def serve(front: Front) -> None:
+        front.model_name = name
+        web.run_app(front.app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
+
+    if a.device.startswith("cuda") and torch.version.cuda:
+        from .compiler import prepare
+        prepare(torch.version.cuda)
 
     from . import vjepa
     from .moshi import find
@@ -428,13 +470,13 @@ def main() -> None:
         from .stream_server import StreamServer
         stream = StreamConfig(max_sessions=a.max_sessions, memory_gb=a.kv_memory_gb, max_window=a.max_window, max_wait_ms=a.max_wait_ms,
                               streaming=a.streaming, device=a.device, dtype=getattr(torch, a.dtype or "float16"))
-        return web.run_app(StreamServer(a.model, stream, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
+        return serve(StreamServer(a.model, stream, a.api_key))
     a.dtype = a.dtype or "bfloat16"
     if find(a.model):
         from .voice import VoiceConfig, VoiceServer
         voice = VoiceConfig(max_sessions=a.max_sessions, kv_memory_gb=a.kv_memory_gb, device=a.device, dtype=getattr(torch, a.dtype),
                             context=int(a.look_back * 12.5) if a.look_back else None, cuda_graphs=not a.no_cuda_graphs, voices=a.voices)
-        return web.run_app(VoiceServer(a.model, voice, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
+        return serve(VoiceServer(a.model, voice, a.api_key))
     cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, host_kv_gb=a.host_kv_gb, disk_kv=f"tcp://{a.shared_kv}" if a.shared_kv else a.disk_kv, disk_kv_gb=a.disk_kv_gb, max_batch=a.max_batch,
                        prefill_budget=a.prefill_budget, max_prefill=a.max_prefill, waves=a.waves, device=a.device, dtype=getattr(torch, a.dtype),
                        tensor_parallel=a.tensor_parallel, expert_parallel=a.expert_parallel, spare_experts=a.balance_experts, prefill_gpu=max(1, a.nodes - a.answer_nodes) if a.prefill_gpu < 0 else a.prefill_gpu,
@@ -446,8 +488,7 @@ def main() -> None:
                        cuda_graphs=not a.no_cuda_graphs, random_weights=a.random_weights, sleep=a.enable_sleep, image_tokens=a.image_cache)
     if a.node_rank:
         return serve_node(a.model, cfg)
-    web.run_app(Server(a.model, cfg, a.api_key, a.admin_key, a.max_image_tokens, tuple(a.image_domain)).app(), host=a.host, port=a.port, access_log=None,
-                loop=new_event_loop())
+    serve(Server(a.model, cfg, a.api_key, a.admin_key, a.max_image_tokens, tuple(a.image_domain)))
 
 
 if __name__ == "__main__":

@@ -45,3 +45,25 @@ jobs:
           uv pip list --system | grep -iE '^(torch|transformers|moshi|numpy|aiohttp) '
       - name: Test
         run: python -m pytest -q -rs --durations 10 -o faulthandler_timeout=300  # shows where a test hangs
+  package:
+    # What somebody gets who installs it: only what the wheel holds and asks for.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install -q uv twine
+          uv build && twine check --strict dist/*
+          uv venv /tmp/clean
+          uv pip install -q -p /tmp/clean --torch-backend cpu dist/*.whl
+      - name: Download a small model by name and open the page
+        run: |
+          cd /tmp
+          /tmp/clean/bin/duplex-infer Qwen/Qwen2.5-0.5B-Instruct --device cpu --kv-memory-gb 1 &
+          timeout 300 sh -c 'until curl -sf http://127.0.0.1:8100/health; do sleep 2; done'
+          curl -sf http://127.0.0.1:8100/ | grep -q '"chat"'
+          curl -sf http://127.0.0.1:8100/v1/chat/completions -H 'Content-Type: application/json' \
+            -d '{"messages": [{"role": "user", "content": "Say hi"}], "max_tokens": 8}'

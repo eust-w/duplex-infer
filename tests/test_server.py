@@ -177,3 +177,32 @@ def test_the_device_is_found(model_dir, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         server.main()
     assert seen[0].device in ("cuda", "mps", "cpu") and seen[0].disk_kv == "tcp://a:1,b:2" and seen[0].waves == 3
+
+
+def test_page_works_in_browsers(port):
+    """They only connect if the server picks one of the protocols they offer, which is how they send a key."""
+    async def go():
+        async with aiohttp.ClientSession() as http:
+            async with http.get(f"http://127.0.0.1:{port}/") as r:
+                page = await r.text()
+                assert r.content_type == "text/html" and 'KIND = "chat"' in page and "{{" not in page
+            async with http.ws_connect(f"http://127.0.0.1:{port}/v1/duplex", protocols=("realtime", "openai-insecure-api-key.x")) as ws:
+                assert ws.protocol == "realtime"
+    asyncio.run(go())
+
+
+def test_models_are_found_by_name(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    from duplex_infer.server import locate
+
+    asked = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda name, **kw: asked.append(name) or "/cache/x")
+    assert locate("Qwen/Qwen3-8B") == "/cache/x" and asked == ["Qwen/Qwen3-8B"]
+    (tmp_path / "org" / "model").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert locate("org/model") == "org/model"  # a directory comes first
+    for wrong in ("./missing", "/models/missing", "../a/b", "missing"):
+        with pytest.raises(SystemExit):
+            locate(wrong)
+    assert len(asked) == 1

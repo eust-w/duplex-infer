@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import math
 import random
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -16,7 +17,9 @@ try:
 except ImportError:
     triton = None
 try:
-    from flashinfer.sampling import top_p_sampling_from_probs as fast
+    # Dozens about what FlashInfer itself uses would bury our messages. It insists on them, so filters do not help.
+    with warnings.catch_warnings(record=True):
+        from flashinfer.sampling import top_p_sampling_from_probs as fast
 except ImportError:
     fast = None
 

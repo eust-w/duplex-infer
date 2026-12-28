@@ -1,17 +1,28 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "duplex-infer"
 version = "0.1.0"
-description = "Full-duplex LLM inference engine: input keeps flowing while output is generated"
+description = "Full-duplex inference engine: models read while you talk, answer at once, and can be interrupted"
 requires-python = ">=3.10"
-license = {text = "MIT"}
-dependencies = ["torch>=2.6", "numpy", "safetensors", "tokenizers<1", "aiohttp"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["llm", "inference", "serving", "full-duplex", "speech", "realtime", "voice", "moshi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.6", "numpy", "safetensors", "tokenizers<1", "aiohttp", "huggingface-hub"]
 
 [project.optional-dependencies]
-cuda = ["flashinfer-python", "triton"]
+all = ["duplex-infer[cuda,fast,structured,voice,videos]"]  # what the README installs
+cuda = ["flashinfer-python; sys_platform == 'linux'", "triton; sys_platform == 'linux'", "cuda-toolkit[nvcc]; sys_platform == 'linux'"]
 fast = ["uvloop", "orjson"]
 structured = ["xgrammar"]
 voice = ["sentencepiece", "sphn"]
@@ -24,5 +35,11 @@ dev = ["pytest", "transformers>=5", "xgrammar", "einops", "openai[realtime]", "a
 duplex-infer = "duplex_infer.server:main"
 duplex-infer-router = "duplex_infer.router:main"
 
+[project.urls]
+Homepage = "https://eust-w.github.io/duplex-infer/"
+Source = "https://github.com/eust-w/duplex-infer"
+Benchmarks = "https://github.com/eust-w/duplex-infer/blob/main/docs/benchmark.md"
+
 [tool.setuptools]
 packages = ["duplex_infer"]
+package-data = {duplex_infer = ["*.html"]}

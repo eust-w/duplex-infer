@@ -207,7 +207,7 @@ def test_over_http(tool_dir, model_dir):
             assert name == "weather" and arguments["city"] in ("Paris", "Rome")
             assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] is None and "index" not in choice["message"]["tool_calls"][0]
             text = await (await c.post("/v1/chat/completions", json={**force, "stream": True})).text()
-            deltas = [json.loads(x[6:])["choices"][0]["delta"] for x in text.splitlines() if x.startswith("data: {") and '"choices":[]' not in x]
+            deltas = [json.loads(x[6:])["choices"][0]["delta"] for x in text.splitlines() if x.startswith("data: {") and '"choices":[]' not in x.replace(" ", "")]
             assert deltas[0]["role"] == "assistant" and named([t for d in deltas for t in d.get("tool_calls", ())]) == [(name, arguments)]
             history = body["messages"] + [{"role": "assistant", "content": None, "tool_calls": choice["message"]["tool_calls"]},
                                           {"role": "tool", "tool_call_id": "x", "content": "sunny"}]
