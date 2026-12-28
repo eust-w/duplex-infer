@@ -7,6 +7,7 @@ name = "duplex-infer"
 version = "0.1.0"
 description = "Full-duplex LLM inference engine: input keeps flowing while output is generated"
 requires-python = ">=3.10"
+license = {text = "MIT"}
 dependencies = ["torch>=2.6", "numpy", "safetensors", "tokenizers<1", "aiohttp"]
 
 [project.optional-dependencies]

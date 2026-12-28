@@ -223,3 +223,7 @@ ACCEL=NVIDIA-A800-SXM4-80GB:1 IMAGE=vllm/vllm-openai:v0.35.0 bench/run.sh my-job
 ```
 
 每个 PR 和推到 `main` 的提交都会在 GitHub Actions 上用支持的最旧和最新的 torch 跑 CPU 测试；GPU 测试需手动在 Salty 上运行。
+
+## 许可证
+
+[MIT](LICENSE)
