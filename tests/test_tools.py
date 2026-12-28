@@ -10,7 +10,7 @@ from duplex_infer.completions import Choice
 from duplex_infer.engine import TokenEvent
 from duplex_infer.metrics import Metrics
 from duplex_infer.sampling import SamplingParams
-from duplex_infer.tools import Calls, ChatTemplate, Forced, Reasoning, parse_tools
+from duplex_infer.tools import Calls, Channels, ChatTemplate, Forced, Reasoning, join, parse_tools
 
 WEATHER = {"type": "function", "function": {"name": "weather", "description": "Tells the weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}}}
@@ -29,7 +29,14 @@ WRITTEN = [  # format, what the model says, the text and the calls in it
     ("hermes", "1 < 2 <tool", "1 < 2 <tool", []),
     ("deepseek", f"Sure.<｜tool▁calls▁begin｜>{BEGIN}function{SEP}weather\n```json\n{ARGS}\n```{END}\n{BEGIN}function{SEP}clock\n```json\n{{}}\n```{END}<｜tool▁calls▁end｜>",
      "Sure.", [PARIS, NOON]),
+    ("deepseek", f"<｜tool▁calls▁begin｜>{BEGIN}function{SEP}weather\n{ARGS}\n{END}{BEGIN}function{SEP}clock{SEP}{{}}{END}<｜tool▁calls▁end｜>", "", [PARIS, NOON]),
+    ("deepseek", f"<｜tool▁calls▁begin｜>{BEGIN}clock{SEP}{{}}{END}<｜tool▁calls▁end｜>\n\nIt is noon.", "", [NOON]),
     ("deepseek", f"<｜tool▁calls▁begin｜>{BEGIN}weather{SEP}{ARGS}{END}{BEGIN}clock{SEP}{{}}{END}<｜tool▁calls▁end｜>", "", [PARIS, NOON]),
+    ("kimi", f"Sure.<|tool_calls_section_begin|><|tool_call_begin|>functions.weather:0<|tool_call_argument_begin|>{ARGS}<|tool_call_end|>"
+     "<|tool_call_begin|>functions.clock:1<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>", "Sure.", [PARIS, NOON]),
+    ("minimax", 'Sure.\n<minimax:tool_call>\n<invoke name="weather">\n<parameter name="city">巴黎</parameter>\n<parameter name="days">2</parameter>\n</invoke>\n'
+     '<invoke name="clock">\n</invoke>\n</minimax:tool_call>', "Sure.", [PARIS, NOON]),
+    ("harmony", f"<|call|>weather<|message|>{ARGS}<|end|>", "", [PARIS]),
     ("llama", f'{{"name": "weather", "parameters": {ARGS}}}; {{"name": "clock", "parameters": {{}}}}', "", [PARIS, NOON]),
     ("llama", f'<|python_tag|>{{"name": "weather", "parameters": {ARGS}}}', "", [PARIS]),
     ("llama", 'It is {"name": 1}', 'It is {"name": 1}', []),
@@ -45,8 +52,8 @@ def in_pieces(text, seed):
         text = text[n:]
 
 
-def named(calls):
-    return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls]
+def named(pieces):
+    return [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in join(pieces)]
 
 
 @pytest.mark.parametrize("form,said,text,calls", WRITTEN)
@@ -57,7 +64,7 @@ def test_calls_are_found_however_the_text_arrives(form, said, text, calls):
             t, c = parser.push(piece, final)
             got, found = got + t, found + c
         assert (got, named(found)) == (text, calls)
-        assert len({c["id"] for c in found}) == len(found)
+        assert len({c["id"] for c in join(found)}) == len(join(found)) and [c["index"] for c in join(found)] == list(range(len(calls)))
     if len(calls) > 1:
         assert named(Calls(form, KNOWN, 1).push(said, True)[1]) == calls[:1]
 
@@ -72,6 +79,32 @@ def test_reasoning_is_told_apart(started, said, thought, answer):
         for piece, final in in_pieces(said, seed):
             got = [a + b for a, b in zip(got, r.push(piece, final))]
         assert got == [thought, answer]
+
+
+@pytest.mark.parametrize("form,said,calls", [(form, said, calls) for form, said, _, calls in WRITTEN if calls])
+def test_arguments_come_out_as_they_are_written(form, said, calls):
+    parser, seen, late = Calls(form, KNOWN), "", 0
+    for i, c in enumerate(said):
+        for p in parser.push(c, False)[1]:
+            seen += p["function"]["arguments"]
+            late += i < len(said) - 1
+    assert late > len(calls) and json.loads(seen[:seen.index("}") + 1]) == calls[0][1]
+
+
+@pytest.mark.parametrize("said,text,arguments", [
+    ('<tool_call>{"name": "weather", "arguments": {"city": "a </tool_call> \\" } b"}}</tool_call> ok', " ok", '{"city": "a </tool_call> \\" } b"}'),
+    ('<tool_call>{"name": "weather", "arguments": {"city": "Par', "", '{"city": "Par'),  # out of tokens
+    ('<tool_call>{"name": "weather", "arguments": {"city": </tool_call>so', "so", '{"city": '),
+    ('<tool_call>{"arguments": {"city": "Rome"}, "name": "weather"}</tool_call>', "", '{"city": "Rome"}'),
+    ("<tool_call><function=weather>\n<parameter=city>\nRome\n</parameter>\n</tool_call>", "", '{"city": "Rome"}'),
+    ("<tool_call>\n<function=clock>\n</function>\n</tool_call>", "", "{}")])
+def test_odd_calls(said, text, arguments):
+    for seed in range(20):
+        parser, got, found = Calls("hermes", KNOWN), "", []
+        for piece, final in in_pieces(said, seed):
+            t, c = parser.push(piece, final)
+            got, found = got + t, found + c
+        assert got == text and join(found)[0]["function"]["arguments"] == arguments and parser.count == 1
 
 
 def test_text_is_not_held_back():
@@ -89,8 +122,8 @@ def test_choices():
     for bad in ({"tool_choice": "required"}, {**ask, "tool_choice": {"function": {"name": "x"}}}, {"tools": [{"type": "web"}]}):
         with pytest.raises(ValueError):
             parse_tools(bad)
-    assert named(Forced().push('{"name": "clock", "arguments": {}}', True)[1]) == [NOON]
-    assert Forced().push('{"name": "clo', True) == ('{"name": "clo', [])
+    assert named(Forced(KNOWN).push('{"name": "clock", "arguments": {}}', True)[1]) == [NOON]
+    assert Forced(KNOWN).push('{"name": "clo', True) == ('{"name": "clo', [])
 
 
 TEMPLATE = """{%- if tools %}# Tools: {% for t in tools %}{{ t | tojson }}{% endfor %} <tool_call>{% endif %}
@@ -169,7 +202,8 @@ def test_over_http(tool_dir, model_dir):
             force = {**body, "tool_choice": {"type": "function", "function": {"name": "weather"}}}
             r = await (await c.post("/v1/chat/completions", json=force)).json()
             choice = r["choices"][0]
-            (name, arguments), = named(choice["message"]["tool_calls"])
+            call, = choice["message"]["tool_calls"]
+            name, arguments = call["function"]["name"], json.loads(call["function"]["arguments"])
             assert name == "weather" and arguments["city"] in ("Paris", "Rome")
             assert choice["finish_reason"] == "tool_calls" and choice["message"]["content"] is None and "index" not in choice["message"]["tool_calls"][0]
             text = await (await c.post("/v1/chat/completions", json={**force, "stream": True})).text()
@@ -185,3 +219,35 @@ def test_over_http(tool_dir, model_dir):
             r = await c.post("/v1/chat/completions", json=body)
             assert r.status == 400 and "no support" in (await r.json())["error"]["message"]
     asyncio.run(go())
+
+
+HARMONY = "<|channel|>analysis<|message|>Look it up.<|end|><|start|>assistant<|channel|>commentary<|message|>One moment.<|end|><|start|>assistant"
+
+
+@pytest.mark.parametrize("begun,said,thought,answer,calls", [
+    (False, f"{HARMONY} to=functions.weather<|channel|>commentary json<|message|>{ARGS}", "Look it up.", "One moment.", [PARIS]),
+    (False, f"{HARMONY}<|channel|>commentary to=functions.weather <|constrain|>json<|message|>{ARGS}<|call|>", "Look it up.", "One moment.", [PARIS]),
+    (False, "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant<|channel|>final<|message|>1 < 2 <|x", "Hm.", "1 < 2 <|x", []),
+    (False, "<|channel|>commentary to=python code<|message|>1+1<|call|>", "1+1", "", []),
+    (True, "Yes.", "", "Yes.", []), (False, "<|channel|>ana", "", "", [])])
+def test_channels(begun, said, thought, answer, calls):
+    for seed in range(20):
+        c, parser, got, found = Channels(begun, True), Calls("harmony", KNOWN), ["", ""], []
+        for piece, final in in_pieces(said, seed):
+            t, a = c.push(piece, final)
+            a, more = parser.push(a, final)
+            got, found = [got[0] + t, got[1] + a], found + more
+        assert (got, named(found)) == ([thought, answer], calls)
+    assert Channels(begun, False).push(said, True) == (thought, answer)
+
+
+def test_calls_as_kimi_and_gpt_oss_want_them(tmp_path):
+    calls = [{"id": i, "type": "function", "function": {"name": n, "arguments": "{}"}} for i, n in (("a", "weather"), ("b", "clock"))]
+    turns = [{"role": "user", "content": "?"}, {"role": "assistant", "content": "", "tool_calls": calls, "reasoning_content": "hm"},
+             {"role": "tool", "tool_call_id": "b", "name": "clock", "content": "noon"}, {"role": "tool", "tool_call_id": "a", "content": "sunny"}]
+    path = tmp_path / "chat_template.jinja"
+    path.write_text("{# tools <|tool_calls_section_begin|> #}{% for m in messages %}{{ m.name or m.role }}{% for c in m.tool_calls %}[{{ c.id }}]{% endfor %}{{ m.tool_call_id }};{% endfor %}")
+    assert ChatTemplate(str(tmp_path)).render(turns, [], True) == "user;assistant[functions.weather:0][functions.clock:1];tool" "functions.clock:1;toolfunctions.weather:0;"
+    path.write_text("{# tools <|channel|>commentary #}{{ reasoning_effort }}{% for m in messages %}{{ m.role }}{% for c in m.tool_calls %}({{ m.thinking }}){{ c.function.name }}{% endfor %}{{ m.content }};{% endfor %}")
+    assert ChatTemplate(str(tmp_path)).render(turns, [], True, options={"reasoning_effort": "high"}) == (
+        "highuser?;assistant(hm)weather;toolsunny;assistant()clock;toolnoon;")

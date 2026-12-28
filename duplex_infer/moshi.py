@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from .mimi import FRAME, Mimi
-from .model import Checkpoint, Model, ModelConfig
+from .model import Checkpoint, Model, ModelConfig, forget_workspaces
 
 TOP_K = 250  # the most that can be asked for
 PAD = 3  # the text of a frame without a new word
@@ -306,6 +306,7 @@ class FrameGraphs:
         if enabled and moshi.model.ops.graphs:
             for B in reversed(self.sizes):
                 self.graphs[B] = self._capture(B)
+            forget_workspaces()
 
     @torch.inference_mode()
     def _capture(self, B: int):

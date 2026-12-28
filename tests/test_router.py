@@ -46,6 +46,13 @@ def test_memory_is_bounded():
     assert len(b.seen) == 10
 
 
+def test_what_decides_in_other_dialects():
+    a = text_of({"model": "m", "system": "s", "messages": [{"role": "user", "content": "x"}, {"role": "user", "content": [{"type": "tool_result", "content": "y"}]}]})
+    assert a.index("s") < a.index("x") < a.index("tool_result")
+    assert text_of({"input": "x"}) == text_of({"prompt": "x"}) == text_of({"text": "x"})
+    assert "hello" in text_of({"instructions": "i", "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]})
+
+
 def test_what_decides():
     ask = {"messages": [{"role": "user", "content": "x"}]}
     assert text_of({**ask, "messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]}) == text_of(ask)
@@ -216,4 +223,44 @@ def test_the_target_stays_what_it_is():
             writer.write(b"GET @example.com/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             assert b" 400 " in (await reader.readline())
             writer.close()
+    asyncio.run(go())
+
+
+def test_what_concerns_every_server_reaches_all():
+    got = []
+
+    def server(name, gpus):
+        async def admin(request):
+            if request.headers.get("Authorization") != "Bearer boss":
+                return web.json_response({"error": {"message": "no"}}, status=403)
+            if request.path == "/model_info":
+                return web.json_response({"success": True, "gpus": gpus})
+            body = await request.json()
+            got.append((name, body))
+            return web.json_response({"success": body.get("fail") != name, "message": name}, status=400 if body.get("fail") == name else 200)
+
+        app = web.Application()
+        app.add_routes([web.get("/health", lambda _: web.json_response({})), web.route("*", "/{path:.*}", admin)])
+        return TestServer(app)
+
+    async def go():
+        servers = [server("a", 2), server("b", 4), server("c", 1)]
+        for s in servers:
+            await s.start_server()
+        async with TestClient(TestServer(Router([str(s.make_url("")) for s in servers], check_every=0.05).app())) as c:
+            boss = {"Authorization": "Bearer boss"}
+            r = await c.post("/flush_cache", json={}, headers=boss)
+            assert r.status == 200 and len((await r.json())["workers"]) == 3 and [n for n, _ in sorted(got, key=lambda x: x[0])] == ["a", "b", "c"]
+            got.clear()
+            r = await c.post("/init_weights_update_group", json={"rank_offset": 1, "world_size": 8}, headers=boss)
+            assert r.status == 200 and {n: b["rank_offset"] for n, b in got} == {"a": 1, "b": 3, "c": 7} and all(b["world_size"] == 8 for _, b in got)
+            r = await c.post("/update_weights_from_disk", json={"fail": "b"}, headers=boss)
+            assert r.status == 400 and (await r.json())["message"] == "b"
+            assert (await c.post("/flush_cache", json={})).status == 400  # the servers check the key
+            assert (await c.post("/init_weights_update_group", json={}, headers=boss)).status == 400
+            await servers[2].close()
+            await asyncio.sleep(0.3)
+            assert (await c.post("/flush_cache", json={}, headers=boss)).status == 503
+        for s in servers:
+            await s.close()
     asyncio.run(go())

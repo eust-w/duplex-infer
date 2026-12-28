@@ -17,12 +17,17 @@ import uuid
 
 from aiohttp import WSMsgType, web
 
+from .admin import Admin
 from .completions import Completions
 from .conversation import ChatFormat, Conversation
+from .dialects import Messages, Native, Responses
 from .engine import Edit, Engine, EngineConfig, EngineLoop, SamplingParams
 from .metrics import Metrics
+from .model import read_config
 from .parallel import apart, serve_node
 from .realtime import ChatTalk, merge
+from .scoring import Scoring
+from .vision import Eyes
 from .wire import drain, dumps, new_event_loop
 
 log = logging.getLogger("duplex_infer")
@@ -30,7 +35,8 @@ log = logging.getLogger("duplex_infer")
 
 def _engine_main(model_dir: str, cfg: EngineConfig, recv, send) -> None:
     engine = Engine.load(model_dir, cfg)
-    for n in (64, cfg.local_prefill + 1):  # the longer one also warms up a GPU for prefill
+    # The longer one also warms up a GPU for prefill. Layers with states have kernels of their own for long inputs.
+    for n in (64, cfg.local_prefill + 1, *[600] * bool(engine.cells)):
         engine.open("warmup")
         engine.edit("warmup", Edit(append=[1] * min(n, cfg.max_len - 16), generate=SamplingParams(max_tokens=8)))
         while engine.has_work:
@@ -113,9 +119,16 @@ class EngineClient:
         self.send(("close", sid))
 
     async def stats(self) -> dict:
+        return await self._ask("stats")
+
+    async def control(self, what: str, **options) -> dict:
+        """Calls a method of the engine. Returns its result with "success", or else a message that tells why not."""
+        return await self._ask("ask", what, options)
+
+    async def _ask(self, op: str, *args) -> dict:
         i = next(self.ids)
         self.replies[i] = self.loop.create_future()
-        self.send(("stats", i))
+        self.send((op, i, *args))
         return await self.replies[i]
 
 
@@ -135,7 +148,7 @@ class Front:
 
     def __init__(self, model_dir: str, engine: EngineClient, api_key: str | None):
         self.model_name = os.path.basename(os.path.normpath(model_dir))
-        self.engine, self.api_key = engine, api_key
+        self.engine, self.api_key, self.admin = engine, api_key, None
 
     def routes(self) -> list:
         raise NotImplementedError
@@ -146,11 +159,14 @@ class Front:
     def app(self) -> web.Application:
         @web.middleware
         async def auth(request, handler):
-            given = request.headers.get("Authorization", "").removeprefix("Bearer ")
+            given = request.headers.get("Authorization", "").removeprefix("Bearer ") or request.headers.get("x-api-key", "")  # Anthropic's
             if not given:  # browsers can only send it along with the names of protocols
                 offered = request.headers.get("Sec-WebSocket-Protocol", "").split(",")
                 given = next((x.strip().removeprefix("openai-insecure-api-key.") for x in offered if "openai-insecure-api-key." in x), "")
-            if self.api_key and request.path not in ("/health", "/healthz", "/readyz") and not hmac.compare_digest(
+            if self.admin and request.path in self.admin.paths:
+                if not self.admin.allows(given):
+                    return web.json_response({"error": {"message": "needs the key given as --admin-key"}}, status=403)
+            elif self.api_key and request.path not in ("/health", "/healthz", "/readyz") and not hmac.compare_digest(
                     given.encode(), self.api_key.encode()):
                 return web.json_response({"error": {"message": "invalid API key"}}, status=401)
             return await handler(request)
@@ -191,17 +207,23 @@ class Front:
 
 
 class Server(Front):
-    def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None):
+    def __init__(self, model_dir: str, cfg: EngineConfig, api_key: str | None = None, admin_key: str | None = None,
+                 max_image_tokens: int = 4096, image_domains: tuple[str, ...] = ()):
         super().__init__(model_dir, EngineClient(model_dir, cfg), api_key)
         self.model_dir, self.fmt = model_dir, ChatFormat(model_dir)
-        self.max_len, self.lora = cfg.max_len, cfg.lora
+        self.labels = read_config(model_dir).labels
+        self.eyes = Eyes.of(model_dir, min(max_image_tokens, cfg.image_tokens), image_domains)
+        self.max_len, self.lora, self.adapting = cfg.max_len, dict(cfg.lora), bool(cfg.lora or cfg.lora_slots)
         self.metrics = Metrics()
-        self.completions = Completions(self)
+        self.completions, self.scoring = Completions(self), Scoring(self)
+        self.dialects = Messages(self), Responses(self), Native(self)
+        self.admin, self.version = Admin(self, admin_key) if admin_key else None, "default"  # of the weights
 
     def routes(self) -> list:
         return [web.get("/v1/duplex", self.duplex), web.get("/v1/realtime", self.realtime),
                 web.post("/v1/chat/completions", self.completions.handle),
-                web.post("/v1/completions", self.completions.handle)]
+                web.post("/v1/completions", self.completions.handle),
+                *self.scoring.routes(), *(r for d in self.dialects for r in d.routes()), *(self.admin.routes() if self.admin else ())]
 
     async def models(self, _):
         return web.json_response({"object": "list", "data": [
@@ -209,7 +231,7 @@ class Server(Front):
 
     def adapter(self, model: str | None) -> str | None:
         """Adapters are requested by model name. Without any, the name does not matter."""
-        if not self.lora or model in (None, self.model_name):
+        if not self.adapting or model in (None, self.model_name):
             return None
         if model not in self.lora:
             raise ValueError(f"unknown model {model!r}")
@@ -217,6 +239,11 @@ class Server(Front):
 
     async def prometheus(self, _):
         return web.Response(text=self.metrics.render(await self.engine.stats()))
+
+    async def _open(self, urls: list[str], kind: str = "image") -> list:
+        if urls and not self.eyes:
+            raise ValueError(f"this model takes no {kind}s")
+        return [await self.eyes.open(url, kind) for url in urls]
 
     async def realtime(self, request):
         """See realtime.py."""
@@ -249,13 +276,14 @@ class Server(Front):
                 for e in merge(await drain(outbox)):
                     await ws.send_str(dumps(e).decode())
 
-        talk = ChatTalk(self.fmt, name if adapter else self.model_name, begin, lambda edits: self.engine.edit(sid, edits))
+        talk = ChatTalk(self.fmt, name if adapter else self.model_name, begin, lambda edits: self.engine.edit(sid, edits),
+                        bool(self.eyes and self.eyes.hear))
         put(talk.begin())
         writing = asyncio.create_task(writer())
         try:
             async for msg in ws:
                 try:
-                    put(talk.receive(msg.data))
+                    put(talk.receive(msg.data, [s for kind, url in talk.media(msg.data) for s in await self._open([url], kind)]))
                 except (ValueError, TypeError, KeyError, AttributeError) as e:
                     put(talk.refuse(e, msg.data))
         finally:
@@ -306,6 +334,11 @@ class Server(Front):
                     else:
                         if m.get("type") == "input.commit":
                             timer.start()
+                        # These come before the text.
+                        seen = [s for key, kind in (("images", "image"), ("videos", "video"), ("audios", "audio")) for s in await self._open(m.get(key) or [], kind)]
+                        if seen:
+                            self.engine.edit(sid, conv.show([p for s in seen for p in s.pictures]))
+                            m["text"] = "".join(s.text for s in seen) + m.get("text", "")
                         apply(conv.handle(m))
                 except (ValueError, TypeError, KeyError, AttributeError) as e:
                     outbox.put_nowait({"type": "error", "message": str(e)})
@@ -321,13 +354,20 @@ def main() -> None:
     p.add_argument("model", help="local model directory (HF layout), or DeterministicTestBackend to try the protocol for streams without a model")
     p.add_argument("--host", default="127.0.0.1", help="use --api-key when exposing this")
     p.add_argument("--port", type=int, default=8100)
-    p.add_argument("--device", default="cuda")
+    p.add_argument("--device", help="cuda (which is also what torch calls AMD's GPUs), mps for a Mac's, cpu, or what else torch knows; the first of these by default")
     p.add_argument("--dtype", choices=["bfloat16", "float16", "float32"], help="bfloat16 by default, and float16 for V-JEPA 2, whose latents suffer from less precision")
     p.add_argument("--max-len", type=int, default=8192)
     p.add_argument("--kv-memory-gb", type=float, default=8.0)
     p.add_argument("--host-kv-gb", type=float, default=0.0, metavar="GB", help="host memory, per GPU, for keys that no longer fit on it")
+    p.add_argument("--disk-kv", metavar="DIR", help="with --host-kv-gb: keep keys there as well, also for after a restart")
+    p.add_argument("--disk-kv-gb", type=float, default=100.0, metavar="GB", help="how much, on all GPUs together")
+    p.add_argument("--shared-kv", metavar="HOST:PORT,...",
+                   help="with --host-kv-gb, instead of --disk-kv: keep keys in the memory of other machines, for all servers that share them; "
+                        "start python -m duplex_infer.store there")
     p.add_argument("--max-batch", type=int, default=128)
-    p.add_argument("--prefill-budget", type=int, default=2048)
+    p.add_argument("--prefill-budget", type=int, default=2048, help="tokens to read per step while others listen")
+    p.add_argument("--max-prefill", type=int, default=32768, help="the same when many wait")
+    p.add_argument("--waves", type=int, default=3, help="in how many steps to read what many have asked at once; more of them pause answers more often, but for less long")
     p.add_argument("--tensor-parallel", type=int, default=1, help="number of GPUs, on all machines together; those for prefill come on top")
     p.add_argument("--expert-parallel", action="store_true",
                    help="with --tensor-parallel, give each GPU whole experts rather than a slice of every one")
@@ -350,6 +390,9 @@ def main() -> None:
                    help="also keep 4-bit weights in bfloat16: more memory, but faster with many sessions")
     p.add_argument("--lora", action="append", default=[], metavar="NAME=DIR",
                    help="load an adapter, used by requests whose model is NAME; repeatable")
+    p.add_argument("--max-loaded-loras", type=int, default=0, metavar="N",
+                   help="allow adapters to be loaded while the server runs, up to N with those given by --lora; see docs/training.md")
+    p.add_argument("--max-lora-rank", type=int, default=16, metavar="R", help="for those: the largest rank to leave room for")
     p.add_argument("--speculative", type=int, default=0, metavar="N",
                    help="guess up to N tokens per step, with the model's MTP layer or else from earlier text")
     p.add_argument("--draft-model", metavar="DIR", help="an EAGLE-3 model that does the guessing; 3 tokens by default")
@@ -362,12 +405,21 @@ def main() -> None:
                         "which is faster but only comes close; see docs/streams.md")
     p.add_argument("--max-window", type=int, default=64, metavar="FRAMES", help="for V-JEPA 2: the longest window that a session may ask for")
     p.add_argument("--max-wait-ms", type=float, default=0.0, help="for V-JEPA 2: hold back batches for others to join")
+    p.add_argument("--max-image-tokens", type=int, default=4096, metavar="N", help="scale images down that would take more tokens than this")
+    p.add_argument("--image-cache", type=int, default=16384, metavar="N", help="tokens' worth of encoded images to keep on each GPU")
+    p.add_argument("--image-domain", action="append", default=[], metavar="HOST",
+                   help="allow images to be fetched from there, * being anywhere; otherwise requests have to contain them. Repeatable")
     p.add_argument("--api-key", default=os.environ.get("DUPLEX_API_KEY"))
+    p.add_argument("--admin-key", default=os.environ.get("DUPLEX_ADMIN_KEY"),
+                   help="allows those who have it to replace weights, take back memory and so on; see docs/training.md")
+    p.add_argument("--enable-sleep", action="store_true", help="allow GPU memory to be given back while the server runs")
     p.add_argument("--no-cuda-graphs", action="store_true")
     p.add_argument("--random-weights", action="store_true", help="for performance work")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     import torch
+
+    a.device = a.device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
 
     from . import vjepa
     from .moshi import find
@@ -383,17 +435,18 @@ def main() -> None:
         voice = VoiceConfig(max_sessions=a.max_sessions, kv_memory_gb=a.kv_memory_gb, device=a.device, dtype=getattr(torch, a.dtype),
                             context=int(a.look_back * 12.5) if a.look_back else None, cuda_graphs=not a.no_cuda_graphs, voices=a.voices)
         return web.run_app(VoiceServer(a.model, voice, a.api_key).app(), host=a.host, port=a.port, access_log=None, loop=new_event_loop())
-    cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, host_kv_gb=a.host_kv_gb, max_batch=a.max_batch,
-                       prefill_budget=a.prefill_budget, device=a.device, dtype=getattr(torch, a.dtype),
+    cfg = EngineConfig(max_len=a.max_len, kv_memory_gb=a.kv_memory_gb, host_kv_gb=a.host_kv_gb, disk_kv=f"tcp://{a.shared_kv}" if a.shared_kv else a.disk_kv, disk_kv_gb=a.disk_kv_gb, max_batch=a.max_batch,
+                       prefill_budget=a.prefill_budget, max_prefill=a.max_prefill, waves=a.waves, device=a.device, dtype=getattr(torch, a.dtype),
                        tensor_parallel=a.tensor_parallel, expert_parallel=a.expert_parallel, spare_experts=a.balance_experts, prefill_gpu=max(1, a.nodes - a.answer_nodes) if a.prefill_gpu < 0 else a.prefill_gpu,
                        prefill_size=a.prefill_size, answer_nodes=a.answer_nodes, nodes=a.nodes,
                        node_rank=a.node_rank, master=a.master, speculative=a.speculative or 3 * bool(a.draft_model),
                        draft_model=a.draft_model, quantize=a.quantize,
                        keep_unpacked=a.keep_unpacked, lora=dict(x.split("=", 1) for x in a.lora),
-                       cuda_graphs=not a.no_cuda_graphs, random_weights=a.random_weights)
+                       lora_slots=max(0, a.max_loaded_loras - len(a.lora)), lora_rank=a.max_lora_rank,
+                       cuda_graphs=not a.no_cuda_graphs, random_weights=a.random_weights, sleep=a.enable_sleep, image_tokens=a.image_cache)
     if a.node_rank:
         return serve_node(a.model, cfg)
-    web.run_app(Server(a.model, cfg, a.api_key).app(), host=a.host, port=a.port, access_log=None,
+    web.run_app(Server(a.model, cfg, a.api_key, a.admin_key, a.max_image_tokens, tuple(a.image_domain)).app(), host=a.host, port=a.port, access_log=None,
                 loop=new_event_loop())
 
 

@@ -39,11 +39,15 @@ class SamplingParams:
     logprobs: int | None = None  # number of alternatives to report; None = no logprobs
     grammar: tuple[str, str] | None = None  # (json | json_schema | call | regex | ebnf, source)
     priority: int = 0  # higher goes first, and may take the memory of lower ones
+    labels: tuple[int, ...] = ()  # report how likely each of these is as the first token
+    embed: bool = False  # report the last hidden state of the input
+    classify: bool = False  # report the scores of the model's classes, if it has any
+    prompt_logprobs: int | None = None  # as logprobs, for the input
 
     def __post_init__(self):
         ok = (self.max_tokens >= 1 and self.temperature >= 0 and 0 < self.top_p <= 1 and self.top_k >= 0
               and 0 <= self.min_p <= 1 and self.repetition_penalty > 0
-              and (self.logprobs is None or 0 <= self.logprobs <= 20))
+              and all(n is None or 0 <= n <= 20 for n in (self.logprobs, self.prompt_logprobs)))
         if not ok:
             raise ValueError(f"sampling parameter out of range: {self}")
         if self.grammar and self.ignore_eos:
@@ -63,16 +67,17 @@ class SamplingParams:
 class Grammars:
     """Compiles output constraints with xgrammar (optional dependency)."""
 
-    def __init__(self, tokenizer_file: str, vocab_size: int, stop_ids: tuple[int, ...]):
+    def __init__(self, model_dir: str, vocab_size: int, stop_ids: tuple[int, ...]):
         try:
             import xgrammar
         except ImportError as e:
             raise ValueError("structured output needs the xgrammar package") from e
-        from tokenizers import Tokenizer
+
+        from .tokens import load_tokenizer
 
         self.xgr = xgrammar
         vocab = [""] * vocab_size
-        for token, i in Tokenizer.from_file(tokenizer_file).get_vocab(with_added_tokens=True).items():
+        for token, i in load_tokenizer(model_dir).get_vocab(with_added_tokens=True).items():
             vocab[i] = token
         self.compiler = xgrammar.GrammarCompiler(xgrammar.TokenizerInfo(
             vocab, xgrammar.VocabType.BYTE_LEVEL, vocab_size=vocab_size, stop_token_ids=list(stop_ids)))
@@ -217,7 +222,7 @@ def sample(logits, rows):
         logits = raw.float().clone()
     for i, (p, state, tokens, _) in enumerate(rows):
         if p.repetition_penalty != 1:
-            ids = put(sorted(set(tokens)))
+            ids = put(sorted(t for t in set(tokens) if t < logits.shape[1]))  # not the parts of pictures
             v = logits[i, ids]
             logits[i, ids] = torch.where(v > 0, v / p.repetition_penalty, v * p.repetition_penalty)
         if (p.presence_penalty or p.frequency_penalty) and state.counts:

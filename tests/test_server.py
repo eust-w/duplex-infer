@@ -86,7 +86,9 @@ def test_chat_completions(port):
                 stats = await r.json()
             async with h.post(url.replace("chat/", ""), json={"prompt": [1, 5, 6], "max_tokens": 2,
                                                              "ignore_eos": True}) as r:
-                assert (await r.json())["usage"] == {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+                assert (await r.json())["usage"] == {
+                    "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}
         assert whole["usage"]["completion_tokens"] == 6 and lines[-1] == "[DONE]"
         text = "".join(c["choices"][0]["delta"].get("content", "") for c in map(json.loads, lines[:-1]) if c["choices"])
         assert text == whole["choices"][0]["message"]["content"]
@@ -120,7 +122,19 @@ def test_openai_options(port):
     assert code == 200 and chat["choices"][0]["message"]["content"] in ("yes", "no")
 
 
-@pytest.mark.parametrize("bad", [{"prompt": []}, {"prompt": [10**9]}, {"prompt": "x", "top_p": 7},
+def test_echo(port):
+    base = {"prompt": [1, 5, 6, 7], "temperature": 0, "ignore_eos": True, "logprobs": 2}
+    _, more = post(port, "/v1/completions", {**base, "echo": True, "max_tokens": 3})
+    _, only = post(port, "/v1/completions", {**base, "echo": True, "max_tokens": 0})
+    _, plain = post(port, "/v1/completions", {**base, "max_tokens": 3})
+    a, b, c = (x["choices"][0] for x in (more, only, plain))
+    assert a["text"] == b["text"] + c["text"] and only["usage"]["completion_tokens"] == 0 and b["finish_reason"] == "length"
+    assert len(b["logprobs"]["tokens"]) == 4 and b["logprobs"]["token_logprobs"][0] is None and len(b["logprobs"]["top_logprobs"][3]) == 2
+    assert len(a["logprobs"]["tokens"]) == 7 and a["logprobs"]["tokens"][4:] == c["logprobs"]["tokens"]
+    assert abs(a["logprobs"]["token_logprobs"][1] - b["logprobs"]["token_logprobs"][1]) < 1e-4
+
+
+@pytest.mark.parametrize("bad", [{"prompt": []}, {"prompt": "x", "max_tokens": 0}, {"prompt": [10**9]}, {"prompt": "x", "top_p": 7},
                                  {"prompt": "x", "stop": [""]}, {"prompt": "x", "n": 0.5},
                                  {"prompt": "x", "regex": "(["}, {"prompt": "x", "priority": "high"}, {"prompt": [1] * 5000}, {}, []])
 def test_bad_requests_get_400(port, bad):
@@ -149,3 +163,17 @@ def test_api_key(model_dir):
             assert (await c.get("/v1/duplex")).status == 401
             assert (await c.get("/v1/models", headers={"Authorization": "Bearer k"})).status == 200
     asyncio.run(go())
+
+
+def test_the_device_is_found(model_dir, monkeypatch):
+    """Nobody has to name it."""
+    import sys
+
+    from duplex_infer import server
+
+    seen = []
+    monkeypatch.setattr(sys, "argv", ["duplex-infer", model_dir, "--shared-kv", "a:1,b:2", "--host-kv-gb", "1"])
+    monkeypatch.setattr(server, "Server", lambda path, cfg, *_, **__: seen.append(cfg) or (_ for _ in ()).throw(KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        server.main()
+    assert seen[0].device in ("cuda", "mps", "cpu") and seen[0].disk_kv == "tcp://a:1,b:2" and seen[0].waves == 3

@@ -25,19 +25,26 @@ import select
 import socket
 import struct
 import time
+from functools import partial
 
 import numpy as np
 import torch
 import torch.distributed as dist
 
+from .disk import Shelf
 from .lora import Adapters
-from .model import Checkpoint, Model, RandomWeights, Runner, new_group, read_config
+from .model import Checkpoint, Model, RandomWeights, Runner, new_group, read_config, shape_of
 from .ops import upload
 from .push import connect
+from .refresh import leave_all, obey
 
 
 def build_runner(model_dir: str, cfg, num_blocks: int, rank: int = 0, world: int = 1, gpu: int | None = None,
                  group=None) -> Runner:
+    if cfg.device == "cuda" and "OMP_NUM_THREADS" not in os.environ:
+        # What there is to do on the CPU is copying. Spreading that over every core of the host gets a container
+        # with a CPU limit throttled, which made loading take minutes and froze the engine for 10 ms per step.
+        torch.set_num_threads(4)
     model_cfg = read_config(model_dir)
     weights = RandomWeights(model_cfg) if cfg.random_weights else Checkpoint(model_dir)
     gpu = rank % max(1, world // _spread(cfg)) if gpu is None else gpu
@@ -45,19 +52,19 @@ def build_runner(model_dir: str, cfg, num_blocks: int, rank: int = 0, world: int
     if cfg.device == "cuda":
         torch.cuda.set_device(gpu)
     model = Model(model_cfg, weights, num_blocks, cfg.block_size, device, cfg.dtype, cfg.max_len, rank, world,
-                  cfg.quantize, Adapters(cfg.lora, model_cfg.mla, model_cfg.is_moe(model_cfg.num_layers - 1)) if cfg.lora else None,
+                  cfg.quantize, Adapters(cfg.lora, model_cfg, partial(shape_of, model_cfg), cfg.lora_slots, cfg.lora_rank) if cfg.lora or cfg.lora_slots else None,
                   mtp=model_cfg.mtp and cfg.speculative > 0 and not cfg.draft_model, keep_unpacked=cfg.keep_unpacked,
-                  expert_parallel=cfg.expert_parallel, spare_experts=cfg.spare_experts, draft_model=cfg.draft_model, group=group)
+                  expert_parallel=cfg.expert_parallel, spare_experts=cfg.spare_experts, draft_model=cfg.draft_model, group=group, sleep=cfg.sleep, image_tokens=cfg.image_tokens, path=model_dir, num_states=cfg.num_states or 0)
     if cfg.device == "cuda" and world > 1 and _spread(cfg) == 1 and cfg.cuda_graphs:
         for m in (model, model.eagle and model.eagle.model):
             if m:
                 m.push = model.push or connect(rank, world, model.device, group)
-    if cfg.device == "cuda" and "OMP_NUM_THREADS" not in os.environ:
-        # What is left on the CPU is small copies. Spreading them over every core of the host gets
-        # a container with a CPU limit throttled, which froze the engine for 10 ms per step.
-        torch.set_num_threads(4)
-    return Runner(model, cfg.max_batch, cfg.cuda_graphs, cfg.speculative if cfg.draft_model else 0,
-                  int(cfg.host_kv_gb * 2**30))
+    runner = Runner(model, cfg.max_batch, cfg.cuda_graphs, cfg.speculative if cfg.draft_model else 0,
+                    int(cfg.host_kv_gb * 2**30))
+    if cfg.disk_kv and runner.host:
+        runner.shelf = model.shelf = Shelf(cfg.disk_kv, runner.host, rank, world, (cfg.block_size, cfg.quantize))
+        runner.shelf.move([model_dir] + [cfg.draft_model] * bool(cfg.draft_model))
+    return runner
 
 
 def _spread(cfg) -> int:
@@ -83,7 +90,7 @@ def _total(cfg) -> int:
 
 class Link:
     """A connection to a rank on another machine, used like a multiprocessing pipe. A message is a
-    JSON value, or a pair of a list of integer arrays and a JSON value."""
+    JSON value, which may have bytes in it, or a pair of a list of integer arrays and such a value."""
 
     def __init__(self, sock):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -91,7 +98,7 @@ class Link:
 
     def send(self, message) -> None:
         arrays, value = message if isinstance(message, tuple) else ([], message)
-        head = json.dumps([value, [(a.dtype.str, len(a)) for a in arrays]]).encode()
+        head = json.dumps([value, [(a.dtype.str, len(a)) for a in arrays]], default=lambda b: {"bytes": b.hex()}).encode()
         self.sock.sendall(struct.pack("<I", len(head)) + head + b"".join(a.tobytes() for a in arrays))
 
     def fileno(self) -> int:
@@ -108,7 +115,7 @@ class Link:
         return data
 
     def recv(self):
-        value, shapes = json.loads(self._read(*struct.unpack("<I", self._read(4))))
+        value, shapes = json.loads(self._read(*struct.unpack("<I", self._read(4))), object_hook=lambda x: bytes.fromhex(x["bytes"]) if x.keys() == {"bytes"} else x)
         arrays = [np.frombuffer(self._read(n * np.dtype(t).itemsize), t) for t, n in shapes]
         return (arrays, value) if arrays else value
 
@@ -181,6 +188,7 @@ def _leave() -> None:
     # Older torch (seen with 2.6) waits for gloo's threads to end without giving up the GIL, which such a
     # thread needs to free the tensor it sent last. Let it have the GIL first.
     time.sleep(0.05)
+    leave_all()
     dist.destroy_process_group()
 
 
@@ -275,14 +283,22 @@ def _worker(model_dir, cfg, num_blocks, rank, world, master, pipe) -> None:
         except EOFError:
             os._exit(0)  # rank 0 is gone; skip NCCL teardown, which would wait for it
         if message is None:
+            if main.shelf:
+                main.shelf.close()
             main.graphs = None  # captured graphs hold on to the communicator
             _leave()
             return
         if isinstance(message, dict):
-            if "balance" in message:
+            if "command" in message:
+                pipe.send(obey(_models(main, helpers), *message["command"]))
+            elif "balance" in message:
                 main.model.balance(message["balance"])
             elif "swap" in message:
                 main.swap(*message["swap"])
+            elif "fetch" in message:
+                main.shelf.read(*message["fetch"])
+            elif "forget" in message:
+                main.shelf.forget(message["forget"])
             elif "op" in message:
                 helpers[message["helper"]].do(message["op"], message["blocks"])
             else:  # who the next messages are for
@@ -293,6 +309,24 @@ def _worker(model_dir, cfg, num_blocks, rank, world, master, pipe) -> None:
             _obey(runner, message)
 
 
+def _models(runner: Runner, helpers) -> list[Model]:
+    return [runner.model] + [h.runner.model for h in helpers if not h.remote]
+
+
+def command(runner, helpers, op: str, *args) -> None:
+    """Has every GPU follow a command from refresh.py, one after the other in the same order on each."""
+    local, others = runner, [link for h in helpers for link in h.links]
+    if isinstance(runner, ParallelRunner):
+        local, others = runner.local, runner.pipes + others
+    for other in others:
+        other.send({"command": [op, args]})
+    # The runner of a set for prefill stands for all ranks here; what this process has of it is its local one.
+    models = [local.model] + [getattr(h.runner, "local", h.runner).model for h in helpers if not h.remote]
+    problems = [obey(models, op, args)] + [other.recv() for other in others]
+    if problem := next(filter(None, problems), None):
+        raise ValueError(problem)
+
+
 def _obey(runner: Runner, message) -> None:
     device, group = runner.model.device, runner.model.group
     if isinstance(message, int):
@@ -300,7 +334,12 @@ def _obey(runner: Runner, message) -> None:
         dist.broadcast(following, 0, group)
         (runner.draft if message > 0 else runner.followed)(following)
         return
-    inputs, carried = message
+    (inputs, carried), more = message, None
+    if isinstance(carried, dict) and "see" in carried:
+        return runner.see(_unpack(inputs))
+    if isinstance(carried, dict):
+        *inputs, more = inputs
+        carried, more = carried["carried"], torch.from_numpy(more)
     if isinstance(carried, list):
         if carried:
             runner.speculate(*_passes(inputs, carried))
@@ -310,7 +349,16 @@ def _obey(runner: Runner, message) -> None:
     carry = torch.empty(carried, dtype=torch.int64, device=device) if carried else None
     if carried:
         dist.broadcast(carry, 0, group)  # only rank 0 samples
-    runner.run([torch.from_numpy(x) for x in inputs], carry)
+    runner.run([torch.from_numpy(x) for x in inputs], carry, more)
+
+
+def _pack(pictures) -> list:
+    """As flat arrays, for messages."""
+    return [np.asarray(x) for pixels, at in pictures for x in (np.array(pixels.shape, np.int32), pixels.reshape(-1), np.array(at, np.int32))]
+
+
+def _unpack(arrays) -> list:
+    return [(pixels.reshape(tuple(shape)), at.tolist()) for shape, pixels, at in zip(*(arrays[i::3] for i in range(3)))]
 
 
 def _passes(arrays, rows):
@@ -368,13 +416,13 @@ class ParallelRunner:
         aside.pipes = [_Aside(pipe, helper.index) for pipe in self.pipes]
         return aside
 
-    def run(self, inputs, carry=None):
-        arrays = [x.numpy() for x in inputs]
+    def run(self, inputs, carry=None, more=None):
+        arrays, carried = [x.numpy() for x in inputs], 0 if carry is None else len(carry)
         for pipe in self.pipes:
-            pipe.send((arrays, 0 if carry is None else len(carry)))
+            pipe.send((arrays, carried) if more is None else ([*arrays, more.numpy()], {"carried": carried}))
         if carry is not None:
             dist.broadcast(carry, 0, self.model.group)
-        return self.local.run(inputs, carry)
+        return self.local.run(inputs, carry, more)
 
     def draft(self, following):
         for pipe in self.pipes:
@@ -397,10 +445,29 @@ class ParallelRunner:
     def host_slots(self) -> int:
         return self.local.host_slots
 
-    def swap(self, saves, loads) -> None:
+    def see(self, pictures) -> None:
         for pipe in self.pipes:
-            pipe.send({"swap": (saves, loads)})
-        self.local.swap(saves, loads)
+            pipe.send((_pack(pictures), {"see": True}))
+        self.local.see(pictures)
+
+    def swap(self, saves, loads, names=()) -> None:
+        for pipe in self.pipes:
+            pipe.send({"swap": (saves, loads, names)})
+        self.local.swap(saves, loads, names)
+
+    def fetch(self, ticket: int, pairs) -> None:
+        for pipe in self.pipes:
+            pipe.send({"fetch": (ticket, pairs)})
+        self.local.fetch(ticket, pairs)
+
+    def forget(self, names) -> None:
+        """What the catalog has deleted here may also be on the disks of other machines."""
+        for pipe in self.pipes:
+            pipe.send({"forget": names})
+
+    @property
+    def shelf(self):
+        return self.local.shelf
 
     def follow(self, *inputs):
         arrays = [x.numpy() for x in inputs]
@@ -417,6 +484,8 @@ class ParallelRunner:
     def close(self) -> None:
         for pipe in self.pipes + self.links:
             pipe.send(None)
+        if self.shelf:
+            self.shelf.close()
         self.local.graphs = None
         _leave()
         for p in self.procs:
@@ -485,6 +554,10 @@ class Prefiller(_Helper):
             b.index_copy_(1, upload(blocks, b.device), part.to(b.device, non_blocking=True))
         self.parts = []
 
+    def see(self, pictures) -> None:
+        with self.active():
+            self.runner.see(pictures)
+
     def deliver(self, blocks: list[int]):
         """Prepares results for the GPUs that answer. Returns a function that tells whether they are
         ready or, asked to wait, copies them. Queuing the copy any sooner would make the steps queued
@@ -547,6 +620,12 @@ def _prefill_worker(model_dir: str, cfg, rank: int, gpu: int, link=None, num_blo
             if message is None:
                 _leave()
                 return
+            if isinstance(message, dict):
+                link.send(obey([model], *message["command"]))
+                continue
+            if message[1] == "see":
+                runner.see(_unpack(message[0]))
+                continue
             (*inputs, blocks), op = [torch.from_numpy(x) for x in message[0]], message[1]
             blocks = upload(blocks.long(), device)
             if op == "fetch":
@@ -584,6 +663,10 @@ class RemotePrefiller(_Helper):
     def _send(self, arrays, op: str) -> None:
         for link in self.links:
             link.send(([x.numpy() for x in arrays], op))
+
+    def see(self, pictures) -> None:
+        for link in self.links:
+            link.send((_pack(pictures), "see"))
 
     def fetch(self, blocks: list[int]) -> None:
         self._send([torch.tensor(blocks, dtype=torch.int32)], "fetch")
@@ -643,9 +726,13 @@ class RemotePrefiller(_Helper):
 
 def close(runner, helpers) -> None:
     """Ends all other processes. Every rank has to take part, or NCCL would wait."""
+    leave_all()
     if isinstance(runner, ParallelRunner):
         runner.close()
-    elif helpers and helpers[0].remote:
+        return
+    if runner.shelf:
+        runner.shelf.close()
+    if helpers and helpers[0].remote:
         for helper in helpers:
             for link in helper.links:
                 link.send(None)

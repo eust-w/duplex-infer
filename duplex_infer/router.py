@@ -21,7 +21,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
-from .conversation import plain
+from .admin import PATHS
 from .wire import dumps, new_event_loop
 
 log = logging.getLogger("duplex_infer")
@@ -105,14 +105,23 @@ class Balancer:
             del self.seen[key]
 
 
+def _words(m: dict) -> str:
+    content = m.get("content")
+    if isinstance(content, list) and all(isinstance(p.get("text"), str) for p in content):
+        return "".join(p["text"] for p in content)
+    return content if isinstance(content, str) else dumps(m).decode()  # calls and their results
+
+
 def text_of(body) -> str:
     """What decides which keys a request can use: the adapter, the functions, and the text from its start."""
     if not isinstance(body, dict):
         return ""
     head = f"{body.get('model')}\n" + (dumps(body["tools"]).decode() if body.get("tools") else "")
-    if "messages" in body:
-        return head + "".join(f"\n{m.get('role')}\n{plain(m.get('content'))}" for m in body["messages"])
-    prompt = body.get("prompt", "")
+    head += "".join(dumps(body[k]).decode() for k in ("system", "instructions") if body.get(k))  # Anthropic's and Responses'
+    if "messages" in body or isinstance(body.get("input"), list) and body["input"] and isinstance(body["input"][0], dict):
+        return head + "".join(f"\n{m.get('role')}\n" + _words(m)
+                              for m in body.get("messages", body.get("input")))
+    prompt = next((body[k] for k in ("prompt", "input", "text", "input_ids") if body.get(k)), "")
     return head + (prompt if isinstance(prompt, str) else dumps(prompt).decode())
 
 
@@ -194,6 +203,8 @@ class Router:
             return web.json_response({"error": {"message": "bad path"}}, status=400)
         if request.path.startswith("/v1/sessions"):
             return web.json_response({"error": {"message": "sessions for streams span several requests; use their server directly"}}, status=501)
+        if request.path in PATHS:
+            return await self._everyone(request)
         socket = request.headers.get("Upgrade", "").lower() == "websocket"
         data, text = b"", ""
         if not socket:
@@ -219,6 +230,40 @@ class Router:
                 w.active -= 1
         return web.json_response({"error": {"message": "all servers are full" if full == 503 else "refused by the server" if full else "no server answers"}},
                                  status=full or 503)
+
+    async def _everyone(self, request):
+        """What changes a server has to reach all of them, or their answers would differ."""
+        workers = list(self.balancer.workers)
+        if not workers or not all(w.up for w in workers):
+            return web.json_response({"success": False, "message": "not all servers answer, and this has to reach every one"}, status=503)
+        headers, data = {k: v for k, v in request.headers.items() if k.lower() not in HOP}, await request.read()
+
+        async def ask(w: Worker, path: str, method: str, data) -> dict:
+            try:
+                async with self.http.request(method, _exact(w.url + path), headers=headers, data=data, allow_redirects=False) as r:
+                    reply = await r.json(content_type=None)
+                    if isinstance(reply, dict):
+                        return {"success": r.status == 200, **reply}
+                    return {"success": False, "message": f"unexpected answer with status {r.status}"}
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+                return {"success": False, "message": repr(e)}
+
+        bodies = [data] * len(workers)
+        if request.path == "/init_weights_update_group":  # each server's GPUs have ranks of their own, in the order of the servers
+            try:
+                body = await request.json()
+                first = int(body["rank_offset"])
+            except (ValueError, TypeError, KeyError):
+                return web.json_response({"success": False, "message": "rank_offset has to be given"}, status=400)
+            about = await asyncio.gather(*(ask(w, "/model_info", "GET", None) for w in workers))
+            if not all("gpus" in a for a in about):
+                return web.json_response({"success": False, "message": "not all servers say how many GPUs they have", "workers": about}, status=400)
+            offsets = itertools.accumulate((a["gpus"] for a in about), initial=first)
+            bodies = [dumps({**body, "rank_offset": at}) for at, _ in zip(offsets, workers)]
+        replies = await asyncio.gather(*(ask(w, request.raw_path, request.method, body) for w, body in zip(workers, bodies)))
+        fine = all(r["success"] for r in replies)
+        worst = replies[0] if fine else next(r for r in replies if not r["success"])
+        return web.json_response({**worst, "success": fine, "workers": {w.url: r for w, r in zip(workers, replies)}}, status=200 if fine else 400)
 
     async def _plain(self, request, url, headers, data):
         started = None

@@ -9,12 +9,45 @@ directly; they are what makes decoding fast and lets one CUDA graph serve any co
 """
 from __future__ import annotations
 
+import functools
 import logging
+import math
 
 import torch
 import torch.nn.functional as F
 
 from .quant import Fp8, Int4Experts
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    put = turn = None
+else:
+    @triton.jit
+    def turn(x, cos, sin, out, N, H, D, WIDE: tl.constexpr, BN: tl.constexpr):
+        """Splits x, [N, 3, H, D], into query, key and value, turns the first two by each token's angles, [N, D], and fills up to WIDE with zeros."""
+        n, h, d = tl.program_id(0) * BN + tl.arange(0, BN), tl.program_id(1), tl.arange(0, WIDE)
+        there, half = (n < N)[:, None] & (d < D)[None, :], D // 2
+        other, at = tl.where(d < half, d + half, d - half), n.to(tl.int64)[:, None] * (3 * H * D) + h * D
+        c = tl.load(cos + n[:, None] * D + d[None, :], mask=there, other=0.0)
+        s = tl.load(sin + n[:, None] * D + d[None, :], mask=there, other=0.0)
+        s = tl.where((d < half)[None, :], -s, s)
+        for i in tl.static_range(3):
+            y = tl.load(x + at + i * H * D + d[None, :], mask=there, other=0.0).to(tl.float32)
+            if i < 2:
+                y = y * c + tl.load(x + at + i * H * D + other[None, :], mask=there, other=0.0).to(tl.float32) * s
+            tl.store(out + ((i * N + n.to(tl.int64))[:, None] * H + h) * WIDE + d[None, :], y.to(out.dtype.element_ty), mask=(n < N)[:, None])
+
+    @triton.jit
+    def put(x, y, a, b, slots, M, width):
+        """Copies rows of x and y to those of a and b that slots names."""
+        m, i = tl.program_id(0) * 8 + tl.arange(0, 8), tl.program_id(1) * 64 + tl.arange(0, 64)
+        there = (m < M)[:, None]
+        at = tl.load(slots + m, mask=m < M, other=0)[:, None] * width + i[None, :]
+        here = m[:, None].to(tl.int64) * width + i[None, :]
+        tl.store(a + at, tl.load(x + here, mask=there, other=0), mask=there)
+        tl.store(b + at, tl.load(y + here, mask=there, other=0), mask=there)
 
 
 def upload(x, device, dtype=None):
@@ -53,16 +86,33 @@ def make_ops(heads, kv_heads, dims, mla, *args):
 
 class TorchOps:
     graphs = False
+    interleaved = False  # whether rotation pairs neighbouring dimensions
+    gelu = False  # rather than SiLU
+    clamped = None  # (alpha, limit) if experts have the gate of gpt-oss, a sigmoid
+    window = None  # how many tokens layers see that look at the last few only
 
     def __init__(self, heads, kv_heads, dims, mla, scale, block_size, max_blocks, cos, sin, dtype, device):
         self.heads, self.kv_heads, self.dims, self.mla, self.scale = heads, kv_heads, dims, mla, scale
         self.block_size, self.max_blocks, self.dtype, self.device = block_size, max_blocks, dtype, device
-        self._rope_table(cos, sin)
+        self.table = self._make_table(cos, sin)
 
-    def _rope_table(self, cos, sin):
+    def _make_table(self, cos, sin):
         # sin carries the signs of the rotation, [-sin, sin]
-        self.cos = cos.repeat(1, 2).to(self.device, self.dtype)
-        self.sin = torch.cat((-sin, sin), -1).to(self.device, self.dtype)
+        return cos.repeat(1, 2).to(self.device, self.dtype), torch.cat((-sin, sin), -1).to(self.device, self.dtype)
+
+    def look_near(self, window: int, cos, sin) -> None:
+        """Some layers see only the last tokens, and have rotations of their own."""
+        self.window, self.near_table = window, self._make_table(cos, sin)
+
+    def place(self, *places):
+        """Rows of the table for tokens whose position differs by direction, to be given to rope() instead of positions."""
+        at = torch.stack(places, 1).long()[:, self.axes]
+        return tuple(x.gather(0, at) for x in self.table)
+
+    def store(self, pools, slots, new) -> None:
+        """Puts a row of each of the new ones at its slot in each of the pools."""
+        for pool, x in zip(pools, new):
+            pool.index_copy_(0, slots, x)
 
     def norm(self, x, weight, eps):
         return F.rms_norm(x, weight.shape, weight, eps)
@@ -73,7 +123,12 @@ class TorchOps:
 
     def glu(self, x):
         gate, up = x.chunk(2, -1)
-        return F.silu(gate) * up
+        return (F.gelu(gate, approximate="tanh") if self.gelu else F.silu(gate)) * up
+
+    def clamped_glu(self, x):
+        (alpha, limit), (gate, up) = self.clamped, x.chunk(2, -1)
+        gate = gate.clamp(max=limit)
+        return gate * torch.sigmoid(gate * alpha) * (up.clamp(-limit, limit) + 1)
 
     # Largest batch whose expert dispatch has fixed shapes, as CUDA graphs need.
     moe_graph_limit = 16
@@ -86,10 +141,10 @@ class TorchOps:
             gain = gain / (gain.sum(-1, keepdim=True) + 1e-20)
         return gain * factor, idx
 
-    def experts(self, x, gain, idx, gate_up, down, lora=None):
+    def experts(self, x, gain, idx, gate_up, down, lora=None, bias=None):
         """Mixture of experts: x [N,H]; gain, idx [N,K]; gate_up [E,H,2I]; down [E,I,H]. An idx of E
         stands for an expert on another GPU, which adds nothing here. lora: the two factors for
-        gate_up and for down, per expert, and for each token a mask of their columns. All experts
+        gate_up and for down, per expert, and for each token a mask of their columns. bias: [E,2I] and [E,H]. All experts
         in one batched product, with tokens binned into [experts, capacity, hidden]."""
         if isinstance(down, (Fp8, Int4Experts)):
             gate_up, down = gate_up.dense().to(x.dtype), down.dense().to(x.dtype)
@@ -107,33 +162,42 @@ class TorchOps:
             bins[idx, row] = values[owner]
             return bins[:E]
 
-        def times(h, w, factors):
-            out = torch.bmm(h, w)
+        def times(h, w, factors, bias):
+            out = torch.bmm(h, w) if bias is None else torch.baddbmm(bias[:, None], h, w)
             if lora:
                 a, b = factors
                 out = out + torch.bmm(torch.bmm(h, a) * mask.repeat(1, 1, a.shape[2] // mask.shape[2]), b)
             return out
 
         gate_up_lora, down_lora, mask = (*lora[:2], bin(lora[2])) if lora else (None, None, None)
-        hidden = self.glu(times(bin(x), gate_up, gate_up_lora).flatten(0, 1)).unflatten(0, (E, capacity))
-        out = F.pad(times(hidden, down, down_lora), (0, 0, 0, 0, 0, 1))[idx, row]
+        first, second = bias or (None, None)
+        glu = self.clamped_glu if self.clamped else self.glu
+        hidden = glu(times(bin(x), gate_up, gate_up_lora, first).flatten(0, 1)).unflatten(0, (E, capacity))
+        out = F.pad(times(hidden, down, down_lora, second), (0, 0, 0, 0, 0, 1))[idx, row]
         return torch.zeros_like(x).index_add_(0, owner, out * gain.reshape(-1, 1).to(x.dtype))
 
-    def rope(self, q, k, pos):
-        """q, k: [M, heads, D]."""
-        cos, sin = self.cos[pos][:, None], self.sin[pos][:, None]
+    def rope(self, q, k, pos, near=False):
+        """q, k: [M, heads, D], of which the first dimensions are rotated, as many as the table has."""
+        cos, sin = (x[:, None] for x in (pos if isinstance(pos, tuple) else (x[pos] for x in (self.near_table if near else self.table))))
+        n = cos.shape[-1]
 
         def rotate(x):
-            if self.mla:  # DeepSeek pairs neighbouring dimensions
+            x, rest = x[..., :n], x[..., n:]
+            if self.interleaved and not self.mla:
+                a, b = x[..., 0::2], x[..., 1::2]
+                c, s = cos[..., :n // 2], sin[..., n // 2:]
+                return torch.cat((torch.stack((a * c - b * s, b * c + a * s), -1).flatten(-2), rest), -1)
+            if self.mla:  # nobody else reads the result, so its order does not matter
                 x = torch.cat((x[..., 0::2], x[..., 1::2]), -1)
             a, b = x.chunk(2, dim=-1)
-            return torch.addcmul(x * cos, torch.cat((b, a), dim=-1), sin)
+            return torch.cat((torch.addcmul(x * cos, torch.cat((b, a), dim=-1), sin), rest), -1)
 
         return rotate(q), rotate(k)
 
-    def plan(self, lens, kv_len, blocks, stage=0):
+    def plan(self, lens, kv_len, blocks, stage=0, whole=None):
         """Returns attend(q, keys, values) -> [M, H, value dim]. With MLA, q is the pair
-        (latent query, rotary query), keys the latent cache, values the rotary key cache."""
+        (latent query, rotary query), keys the latent cache, values the rotary key cache.
+        whole: triples of a row, and the start and end in its sequence of tokens that all see each other."""
         B, T = len(lens), int(lens.max())
         used = -(-kv_len // self.block_size)
         N = int(used.max())
@@ -143,25 +207,40 @@ class TorchOps:
         cols = torch.arange(len(rows)) - (lens.cumsum(0) - lens)[rows]
         last_seen = (kv_len - lens)[:, None, None] + torch.arange(T)[None, :, None]
         S, D = N * self.block_size, self.device
-        visible = upload(torch.arange(S)[None, None] <= last_seen, D)
-        mask = torch.zeros(B, T, S, device=D, dtype=self.dtype).masked_fill_(~visible, float("-inf"))
+        visible = torch.arange(S)[None, None] <= last_seen
+        for row, a, b in whole.tolist() if whole is not None else ():
+            first = int(kv_len[row] - lens[row])
+            visible[row, max(0, a - first):max(0, b - first), a:b] = True
+        visible = upload(visible, D)
+        def fold(visible):
+            mask = torch.zeros(B, T, S, device=D, dtype=self.dtype).masked_fill_(~visible, float("-inf"))
+            return mask.repeat(1, G, 1)[:, None]
+
         # Grouped-query attention without repeating K/V: fold the query groups that share a KV
         # head into the query-length axis, so each KV head is read once.
         K, G = self.kv_heads, self.heads // self.kv_heads
-        mask = mask.repeat(1, G, 1)[:, None]
+        mask = fold(visible)
+        if self.window:
+            near_mask = fold(visible & upload(torch.arange(S)[None, None] > last_seen - self.window, D))
         table, rows, cols = upload(table, D), upload(rows, D), upload(cols, D)
 
         def read(pool):
             return pool[table].view(B, S, K, -1).transpose(1, 2)
 
-        def attend(q, keys, values):
+        def attend(q, keys, values, near=False, sinks=None):
+            """sinks: for each head, the score of one more thing to look at, which has nothing to say."""
             k, v = read(keys), read(values)
+            seen = near_mask if near else mask
             if self.mla:
                 q, k, v = torch.cat(q, -1), torch.cat((k, v), -1), k
             dense = q.new_zeros(B, T, *q.shape[1:])
             dense[rows, cols] = q
             dense = dense.view(B, T, K, G, -1).permute(0, 2, 3, 1, 4).reshape(B, K, G * T, -1)
-            out = F.scaled_dot_product_attention(dense, k, v, attn_mask=mask, scale=self.scale)
+            if sinks is not None:
+                k, v = F.pad(k, (0, 0, 0, 1)), F.pad(v, (0, 0, 0, 1))
+                scores = sinks.view(1, K, G, 1).expand(B, K, G, T).reshape(B, K, G * T, 1)
+                seen = torch.cat((seen.expand(B, K, G * T, S), scores.to(seen.dtype)), -1)
+            out = F.scaled_dot_product_attention(dense, k, v, attn_mask=seen, scale=self.scale)
             return out.view(B, K, G, T, -1).permute(0, 3, 1, 2, 4).reshape(B, T, K * G, -1)[rows, cols]
 
         return attend
@@ -182,15 +261,25 @@ class FlashOps(TorchOps):
         except ImportError:
             pass  # without triton, larger batches of MoE models run without graphs
         else:
-            self.choose, self.experts, self.moe_graph_limit = choose, fused_experts, 1 << 30
+            self.choose, self.moe_graph_limit = choose, 1 << 30
+            self.experts = lambda *args: fused_experts(*args, clamped=self.clamped)
         super().__init__(*args)
         # Scratch space of the attention kernels. Batches run one after another, so they share it.
         # Enough for all but the largest graphs with many heads: see recorder().
         self.workspace = torch.zeros(128 << 20, dtype=torch.uint8, device=self.device)
         self.eager = []
 
-    def _rope_table(self, cos, sin):
-        self.table = torch.cat((cos, sin), -1).float().to(self.device)
+    def _make_table(self, cos, sin):
+        return torch.cat((cos, sin), -1).float().to(self.device)
+
+    def store(self, pools, slots, new) -> None:
+        a, b = pools
+        if put is None or a.shape != b.shape or a.dtype != b.dtype or a.element_size() != 2 or a[0].numel() % 64:
+            return super().store(pools, slots, new)
+        # One launch instead of two.
+        (M, *_), width = new[0].shape, a[0].numel()
+        x, y = (t.contiguous().view(torch.int16) for t in new)
+        put[(-(-M // 8), width // 64)](x, y, a.view(torch.int16), b.view(torch.int16), slots, M, width)
 
     def norm(self, x, weight, eps):
         flat = x.reshape(-1, x.shape[-1])
@@ -201,21 +290,52 @@ class FlashOps(TorchOps):
         return x, residual
 
     def glu(self, x):
-        return self.fi.activation.silu_and_mul(x)
+        return (self.fi.activation.gelu_tanh_and_mul if self.gelu else self.fi.activation.silu_and_mul)(x)
 
-    def rope(self, q, k, pos):
-        D = q.shape[-1]
+    def place(self, *places):
+        return torch.arange(len(places[0]), device=self.device, dtype=torch.int32), self.table.gather(0, torch.stack(places, 1).long()[:, self.axes])
+
+    def rope(self, q, k, pos, near=False):
+        pos, table = pos if isinstance(pos, tuple) else (pos, self.near_table if near else self.table)
         a, b = self.fi.rope.apply_rope_with_cos_sin_cache(
-            pos, q.flatten(1), k.flatten(1), D, self.table, is_neox=not self.mla)
+            pos, q.flatten(1), k.flatten(1), q.shape[-1], table, is_neox=not self.interleaved)
         return a.view(q.shape), b.view(k.shape)
 
-    def plan(self, lens, kv_len, blocks, stage=0):
+    @property
+    def sights(self):
+        """How far back layers look, in tokens before the current one; a plan is good for one of these."""
+        return (-1, self.window - 1) if self.window else (-1,)
+
+    def plan(self, lens, kv_len, blocks, stage=0, whole=None):
         """Batches queued without waiting for each other need different stages: a plan is staged in a
         host buffer of its wrapper."""
+        if whole is not None and len(whole):
+            return self._mixed(lens, kv_len, blocks, stage, whole)
         while len(self.eager) <= stage:
-            self.eager.append(self.fi.BatchMLAPagedAttentionWrapper(self.workspace, backend="fa2") if self.mla
-                              else self.fi.BatchPrefillWithPagedKVCacheWrapper(self.workspace))
+            self.eager.append([self.fi.BatchMLAPagedAttentionWrapper(self.workspace, backend="fa2") if self.mla
+                               else self.fi.BatchPrefillWithPagedKVCacheWrapper(self.workspace) for _ in self.sights])
         return self._plan(self.eager[stage], False, False, lens, kv_len, blocks)
+
+    def _mixed(self, lens, kv_len, blocks, stage, whole):
+        """The kernels cannot let tokens see later ones, so rows in which some do go without them."""
+        special = torch.zeros(len(lens), dtype=torch.bool)
+        special[whole[:, 0].long()] = True
+        used, parts = -(-kv_len // self.block_size), []
+        for mine, plan in ((special, functools.partial(super().plan, whole=torch.cat(((special.cumsum(0) - 1)[whole[:, :1].long()].to(whole.dtype), whole[:, 1:]), 1))),
+                           (~special, functools.partial(self.plan, stage=stage))):
+            if mine.any():
+                at = upload(torch.repeat_interleave(mine, lens).nonzero()[:, 0], self.device)
+                parts.append((at, plan(lens[mine], kv_len[mine], blocks[torch.repeat_interleave(mine, used)])))
+
+        def attend(q, *args, **options):
+            out = None
+            for at, some in parts:
+                y = some(q[at], *args, **options)
+                out = q.new_empty(len(q), *y.shape[1:]) if out is None else out
+                out[at] = y.to(out.dtype)
+            return out
+
+        return attend
 
     def recorder(self, R, M):
         """plan() for exactly R rows with M tokens in all, reusing buffers a CUDA graph can hold on to."""
@@ -231,23 +351,24 @@ class FlashOps(TorchOps):
                 self.workspace = torch.zeros(need, dtype=torch.uint8, device=self.device)
         fi, W, table = self.fi, self.workspace, R * self.max_blocks
         # The decode kernel only wins while query heads do not share KV heads.
-        decode = not self.mla and M == R and self.heads // self.kv_heads < 4
+        decode = not self.mla and M == R and self.heads // self.kv_heads < 4 and not self.window  # it knows no windows
         if self.mla:
-            w = fi.BatchMLAPagedAttentionWrapper(W, True, ints(R + 1), ints(R + 1), ints(table), ints(R), backend="fa2")
+            w = [fi.BatchMLAPagedAttentionWrapper(W, True, ints(R + 1), ints(R + 1), ints(table), ints(R), backend="fa2")]
         elif decode:
-            w = fi.BatchDecodeWithPagedKVCacheWrapper(
+            w = [fi.BatchDecodeWithPagedKVCacheWrapper(
                 W, use_cuda_graph=True, paged_kv_indptr_buffer=ints(R + 1),
-                paged_kv_indices_buffer=ints(table), paged_kv_last_page_len_buffer=ints(R))
+                paged_kv_indices_buffer=ints(table), paged_kv_last_page_len_buffer=ints(R))]
         else:
-            w = fi.BatchPrefillWithPagedKVCacheWrapper(
+            w = [fi.BatchPrefillWithPagedKVCacheWrapper(
                 W, use_cuda_graph=True, qo_indptr_buf=ints(R + 1), paged_kv_indptr_buf=ints(R + 1),
-                paged_kv_indices_buf=ints(table), paged_kv_last_page_len_buf=ints(R), max_total_num_rows=M)
+                paged_kv_indices_buf=ints(table), paged_kv_last_page_len_buf=ints(R), max_total_num_rows=M) for _ in self.sights]
         return lambda *layout: self._plan(w, decode, M > R, *layout)
 
-    def _plan(self, wrapper, decode, causal, lens, kv_len, blocks):
+    def _plan(self, wrappers, decode, causal, lens, kv_len, blocks):
         def offsets(n):
             return F.pad(n.cumsum(0), (1, 0)).int()
 
+        wrapper = wrappers[0]
         # A single token sees all there is. The kernels are much faster when not told to hide anything.
         many = causal or bool((lens > 1).any())
         used = -(-kv_len // self.block_size)
@@ -264,8 +385,18 @@ class FlashOps(TorchOps):
         tail = (kv_len - (used.int() - 1) * self.block_size).pin_memory()
         shape = (self.heads, self.kv_heads, self.dims[0], self.block_size)
         if decode:
-            wrapper.plan(pages, blocks, tail, *shape, q_data_type=self.dtype, kv_data_type=self.dtype)
+            wrapper.plan(pages, blocks, tail, *shape, sm_scale=self.scale, q_data_type=self.dtype, kv_data_type=self.dtype)
         else:
-            wrapper.plan(rows, pages, blocks, tail, *shape, causal=many,
-                         q_data_type=self.dtype, kv_data_type=self.dtype)
+            for w, sight in zip(wrappers, self.sights):
+                w.plan(rows, pages, blocks, tail, *shape, causal=many, sm_scale=self.scale, window_left=sight,
+                       q_data_type=self.dtype, kv_data_type=self.dtype)
+        if self.window:
+            def attend(q, keys, values, near=False, sinks=None):
+                if sinks is None:
+                    return wrappers[near].run(q, (keys, values))
+                # The kernels know no sinks, but tell the logarithm, to base 2, of the sum that attention divides by, to which a sink adds.
+                out, total = wrappers[near].run(q, (keys, values), return_lse=True)
+                return out * torch.sigmoid(total * math.log(2) - sinks)[..., None].to(out.dtype)
+
+            return attend
         return lambda q, keys, values: wrapper.run(q, (keys, values))

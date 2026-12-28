@@ -6,7 +6,7 @@ retry() { for _ in 1 2 3 4 5 6; do "$@" && return; sleep 2; done; echo "FAILED: 
 if [ ! -e /usr/include/python3.12/Python.h ]; then  # Triton compiles its driver on first use
   sed -i -E 's#https?://(archive|security).ubuntu.com#http://mirrors.aliyun.com#' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null
   retry apt-get update -qq
-  retry apt-get install -y -qq python3.12-dev >/dev/null
+  retry apt-get install -y -qq python3.12-dev libssl-dev >/dev/null  # the latter for HiCache
 fi
 uv venv /tmp/sg --python python3.12
 retry uv pip install -q --python /tmp/sg/bin/python --prerelease=allow "sglang[all]==${SGLANG_VERSION:-1.0.1}"

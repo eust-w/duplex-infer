@@ -257,3 +257,26 @@ def test_other_chat_formats(marks, want, tmp_path):
     ids = fmt.render([{"role": "system", "content": "Hi."}, {"role": "user", "content": "a"},
                       {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}])
     assert tk.decode(ids, skip_special_tokens=False) == want
+    # Spaces around what the user says go if the model's own template drops them.
+    for trim in ("", " | trim"):
+        (tmp_path / "chat_template.jinja").write_text("{% for m in messages %}<" + "{{ m.content" + trim + " }}>{% endfor %}")
+        got = ChatFormat(str(tmp_path)).render([{"role": "user", "content": " a "}, {"role": "assistant", "content": "b"}])
+        assert (" a " in tk.decode(got, skip_special_tokens=False)) == (not trim)
+
+
+def test_instructions_that_the_template_brings(tmp_path):
+    """Qwen2.5 is told who it is unless there are other instructions, even empty ones."""
+    marks = ["<|im_start|>", "<|im_end|>"]
+    tk = Tokenizer(models.BPE())
+    tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tk.decoder = decoders.ByteLevel()
+    tk.train_from_iterator(["a b"], trainers.BpeTrainer(vocab_size=300, special_tokens=marks, initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
+    tk.save(str(tmp_path / "tokenizer.json"))
+    rest = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    ask, told = [{"role": "user", "content": "a"}], "<|im_start|>system\nBe kind.<|im_end|>\n"
+    for first, want in (("", ""), ("{% if messages[0].role != 'system' %}" + told + "{% endif %}", told)):
+        (tmp_path / "chat_template.jinja").write_text(first + rest)
+        fmt = ChatFormat(str(tmp_path))
+        assert tk.decode(fmt.render(ask, False), skip_special_tokens=False).startswith(want + "<|im_start|>user\na<|im_end|>")
+        assert tk.decode(fmt.begin("")[0], skip_special_tokens=False) == want
+        assert "Be kind" not in tk.decode(fmt.render([{"role": "system", "content": ""}, *ask], False), skip_special_tokens=False)

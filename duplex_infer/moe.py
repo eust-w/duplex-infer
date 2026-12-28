@@ -37,8 +37,8 @@ def _digits(at, shift, k, col, columns, mask):
 @triton.jit
 def _gate_up(x, weight, scale, shift, out, pairs, experts, lora_a, lora_b, lora_mask, E, K, H, I,
              BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, FP8: tl.constexpr, R: tl.constexpr,
-             GROUP: tl.constexpr):
-    """out[pair] = silu(x W_gate) * (x W_up), with weight [E, H, 2 I]."""
+             GROUP: tl.constexpr, bias, alpha, limit, CLAMPED: tl.constexpr):
+    """out[pair] = silu(x W_gate) * (x W_up), with weight [E, H, 2 I]; if CLAMPED, what gpt-oss has instead."""
     block, n = tl.program_id(0), tl.program_id(1)
     e = tl.load(experts + block)
     if e >= E:
@@ -77,7 +77,13 @@ def _gate_up(x, weight, scale, shift, out, pairs, experts, lora_a, lora_b, lora_
         at = lora_b + (e.to(tl.int64) * R + r[:, None]) * 2 * I + col[None, :]
         gate += tl.dot(low.to(tl.bfloat16), tl.load(at, mask=col[None, :] < I, other=0.0))
         up += tl.dot(low.to(tl.bfloat16), tl.load(at + I, mask=col[None, :] < I, other=0.0))
-    y = gate * tl.sigmoid(gate) * up
+    if CLAMPED:
+        gate += tl.load(bias + e * 2 * I + col, mask=col < I, other=0.0).to(tl.float32)[None, :]
+        up += tl.load(bias + e * 2 * I + I + col, mask=col < I, other=0.0).to(tl.float32)[None, :]
+        gate = tl.minimum(gate, limit)
+        y = gate * tl.sigmoid(gate * alpha) * (tl.maximum(tl.minimum(up, limit), -limit) + 1)
+    else:
+        y = gate * tl.sigmoid(gate) * up
     tl.store(out + pair[:, None] * I + col[None, :], y.to(out.dtype.element_ty),
              mask=used[:, None] & (col[None, :] < I))
 
@@ -85,7 +91,7 @@ def _gate_up(x, weight, scale, shift, out, pairs, experts, lora_a, lora_b, lora_
 @triton.jit
 def _down(x, weight, scale, shift, gain, out, pairs, experts, lora_a, lora_b, lora_mask, E, K, H, I,
           BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, FP8: tl.constexpr, R: tl.constexpr,
-          GROUP: tl.constexpr):
+          GROUP: tl.constexpr, bias, BIASED: tl.constexpr):
     """out[pair] = gain[pair] * x[pair] W, with weight [E, I, H]."""
     block, n = tl.program_id(0), tl.program_id(1)
     e = tl.load(experts + block)
@@ -119,6 +125,8 @@ def _down(x, weight, scale, shift, gain, out, pairs, experts, lora_a, lora_b, lo
         low *= tl.load(lora_mask + (pair // K)[:, None] * R + r[None, :], mask=used[:, None], other=0.0)
         at = lora_b + (e.to(tl.int64) * R + r[:, None]) * H + col[None, :]
         y += tl.dot(low.to(tl.bfloat16), tl.load(at, mask=col[None, :] < H, other=0.0))
+    if BIASED:
+        y += tl.load(bias + e * H + col, mask=col < H, other=0.0).to(tl.float32)[None, :]
     y *= tl.load(gain + pair, mask=used, other=0.0)[:, None]
     tl.store(out + pair[:, None] * H + col[None, :], y.to(out.dtype.element_ty),
              mask=used[:, None] & (col[None, :] < H))
@@ -220,7 +228,7 @@ def _padded(a, b, mask):
     return F.pad(a, (0, extra)), F.pad(b, (0, 0, 0, extra)), F.pad(mask, (0, extra)).float()
 
 
-def fused_experts(x, gain, idx, gate_up, down, lora=None):
+def fused_experts(x, gain, idx, gate_up, down, lora=None, bias=None, clamped=None):
     """See TorchOps.experts. Weights are bfloat16 tensors or Fp8."""
     (n, K), (E, I, H) = idx.shape, down.shape
     BM = 16 if n * K <= 32 * E else 64
@@ -241,7 +249,9 @@ def fused_experts(x, gain, idx, gate_up, down, lora=None):
     gate_up, down = ((w, None, None) if isinstance(w, torch.Tensor) else (w.q, w.scale, getattr(w, "shift", None))
                      for w in (gate_up, down))
     _gate_up[(len(experts), triton.cdiv(I, wide))](
-        x, *gate_up, hidden, pairs, experts, *up_lora, E, K, H, I, R=R[0], GROUP=groups[0], BN=wide, **size)
+        x, *gate_up, hidden, pairs, experts, *up_lora, E, K, H, I, R=R[0], GROUP=groups[0], BN=wide,
+        bias=bias and bias[0], alpha=clamped[0] if clamped else 0.0, limit=clamped[1] if clamped else 0.0, CLAMPED=bool(clamped), **size)
     _down[(len(experts), triton.cdiv(H, deep))](
-        hidden, *down, gain.reshape(-1).float(), out, pairs, experts, *down_lora, E, K, H, I, R=R[1], GROUP=groups[1], BN=deep, **size)
+        hidden, *down, gain.reshape(-1).float(), out, pairs, experts, *down_lora, E, K, H, I, R=R[1], GROUP=groups[1], BN=deep,
+        bias=bias and bias[1], BIASED=bias is not None, **size)
     return out.view(n, K, H).sum(1)

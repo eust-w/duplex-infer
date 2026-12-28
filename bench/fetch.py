@@ -2,11 +2,13 @@
 
 "random" fetches no weights. "same" writes random ones to disk, for a fair comparison of mixtures of
 experts: servers that each make up their own do not spread tokens over equally many experts."""
+import http.client
 import json
 import os
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 
@@ -22,7 +24,8 @@ def get(file, optional=False):
     """Resumable download. A chunk is kept only if the server says it starts where we left off."""
     path = os.path.join(out, file)
     for attempt in range(60):
-        have = os.path.getsize(path) if os.path.exists(path) else 0
+        # The last byte is asked for again: for what comes after a complete file, servers send all sorts of things.
+        have = max(0, os.path.getsize(path) - 1) if os.path.exists(path) else 0
         headers = {"User-Agent": "curl/8", **({"Range": f"bytes={have}-"} if have else {})}
         try:
             with urllib.request.urlopen(urllib.request.Request(BASE + file, headers=headers), timeout=30) as r:
@@ -31,7 +34,8 @@ def get(file, optional=False):
                 total = int(span.rsplit("/")[-1]) if span else int(r.headers.get("Content-Length") or -1)
                 if start not in (0, have):
                     raise OSError(f"asked for byte {have}, got {span}")
-                with open(path, "ab" if start else "wb") as f:
+                with open(path, "r+b" if start else "wb") as f:
+                    f.seek(start)
                     while chunk := r.read(1 << 16):
                         f.write(chunk)
             if total in (-1, os.path.getsize(path)):
@@ -56,6 +60,66 @@ def get(file, optional=False):
     sys.exit(f"giving up on {file}")
 
 
+PART, LINES = 32 << 20, int(os.environ.get("LINES", 24))
+
+
+def large(files):
+    """Files in parts, over many connections, as each is slow. What is there already is kept: a list of parts says so."""
+    def part(file, start, end):
+        data, attempt = bytearray(), 0
+        while attempt < 60:
+            here = start + len(data)  # what came before a connection broke is kept
+            try:
+                ask = urllib.request.Request(BASE + file, headers={"User-Agent": "curl/8", "Range": f"bytes={here}-{end - 1}"})
+                with urllib.request.urlopen(ask, timeout=20) as r:
+                    if not (r.headers.get("Content-Range") or "").startswith(f"bytes {here}-{end - 1}/"):
+                        raise OSError(f"asked for {here}, got {r.headers.get('Content-Range')}")
+                    while some := r.read1(1 << 18):
+                        data += some
+                        attempt = 0
+                if len(data) == end - start:
+                    with open(os.path.join(out, file), "r+b") as f:
+                        f.seek(start)
+                        f.write(data)
+                    with open(os.path.join(out, f".{file}.parts"), "a") as f:
+                        f.write(f"{start}\n")
+                    return
+            except (OSError, http.client.HTTPException):  # of the first kind are the errors of urllib
+                pass
+            attempt += 1
+            time.sleep(min(2 * attempt, 20))
+        raise SystemExit(f"giving up on {file}")
+
+    def measure(file):
+        ask = urllib.request.Request(BASE + file, headers={"User-Agent": "curl/8", "Range": "bytes=0-0"})
+        for attempt in range(20):
+            try:
+                with urllib.request.urlopen(ask, timeout=30) as r:
+                    return int(r.headers["Content-Range"].rsplit("/")[-1])
+            except (OSError, TypeError) as e:
+                if getattr(e, "code", None) == 404:
+                    raise SystemExit(f"there is no {file}") from None
+                time.sleep(attempt)
+        raise SystemExit(f"giving up on {file}")
+
+    with ThreadPoolExecutor(16) as pool:
+        sizes = list(pool.map(measure, files))
+    work = []
+    for file, size in zip(files, sizes):
+        path, done = os.path.join(out, file), os.path.join(out, f".{file}.parts")
+        have = set(map(int, open(done).read().split())) if os.path.exists(done) and os.path.exists(path) else set()
+        if not have:
+            with open(path, "wb") as f:
+                f.truncate(size)
+        work += [(file, i, min(i + PART, size)) for i in range(0, size, PART) if i not in have]
+    begun, total, n = time.time(), sum(b - a for _, a, b in work), 0
+    with ThreadPoolExecutor(LINES) as pool:
+        for i, (_, a, b) in enumerate(pool.map(lambda w: (part(*w), w)[1], work)):
+            n += b - a
+            if i % 64 == 63 or i == len(work) - 1:
+                print(f"{n / 1e9:.1f} of {total / 1e9:.1f} GB, {n / 1e6 / (time.time() - begun):.0f} MB/s", flush=True)
+
+
 if weights == "voice":  # Moshi: no two releases name their files alike
     api = BASE.replace("/models/", "/api/v1/models/").replace("resolve/master/", "repo/files?Revision=master")
     with urllib.request.urlopen(urllib.request.Request(api, headers={"User-Agent": "curl/8"}), timeout=30) as r:
@@ -66,9 +130,11 @@ if weights == "voice":  # Moshi: no two releases name their files alike
     open(ready, "w").close()
     sys.exit()
 get("config.json")
-for f in ("tokenizer.json", "tokenizer_config.json"):
-    get(f, optional=weights == "draft")
-get("generation_config.json", optional=True)
+if not get("tokenizer.json", optional=True) and weights != "draft":  # Kimi has another kind
+    get("tiktoken.model", optional=True) or (get("vocab.json"), get("merges.txt"))
+get("tokenizer_config.json", optional=weights == "draft")
+for f in ("generation_config.json", "chat_template.jinja", "chat_template.json", "processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json", "special_tokens_map.json"):
+    get(f, optional=True)
 if "auto_map" in json.load(open(os.path.join(out, "config.json"))):  # code that other servers want to run
     kind = json.load(open(os.path.join(out, "config.json")))["model_type"]
     for f in (f"configuration_{kind}.py", f"modeling_{kind}.py"):
@@ -76,10 +142,12 @@ if "auto_map" in json.load(open(os.path.join(out, "config.json"))):  # code that
 if weights in ("real", "draft"):
     if get("model.safetensors.index.json", optional=True):
         index = json.load(open(os.path.join(out, "model.safetensors.index.json")))
-        for f in sorted(set(index["weight_map"].values())):
-            get(f)
-    elif not get("model.safetensors", optional=True):
-        get("pytorch_model.bin")
+        large(sorted(set(index["weight_map"].values())))
+    else:
+        try:
+            large(["model.safetensors"])
+        except SystemExit:
+            get("pytorch_model.bin")
 elif weights == "same":
     from safetensors.torch import save_file
 

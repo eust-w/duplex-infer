@@ -10,6 +10,7 @@ from safetensors.torch import save_file
 from duplex_infer import Edit, Engine, EngineConfig, SamplingParams
 from duplex_infer.model import Model, ModelConfig, RandomWeights, Runner, read_config
 from duplex_infer.ops import TorchOps
+from duplex_infer.refresh import Asked
 from duplex_infer.quant import Fp8, Int4, Int4Experts, Int4Matrix
 from duplex_infer.sampling import SampleState, sample
 
@@ -24,11 +25,37 @@ CONFIGS = {
                         topk_group=2, norm_topk_prob=True, routed_scaling_factor=2.5),
     "qwen3_moe": dict(BASE, model_type="qwen3_moe", num_key_value_heads=4, head_dim=64, moe_intermediate_size=64, num_experts=16,
                       num_experts_per_tok=4, norm_topk_prob=True),
+    "glm4": dict(BASE, model_type="glm4", num_key_value_heads=4, head_dim=64, attention_bias=True, partial_rotary_factor=0.5),
+    "gemma3": dict(BASE, model_type="gemma3_text", num_key_value_heads=4, head_dim=64, sliding_window=64, query_pre_attn_scalar=64,
+                   layer_types=["sliding_attention", "full_attention", "sliding_attention"], tie_word_embeddings=True),
+    "minimax_m2": dict(BASE, model_type="minimax_m2", num_key_value_heads=4, head_dim=64, num_local_experts=16, num_experts_per_tok=4, rotary_dim=32),
+    "gpt_oss": dict(BASE, model_type="gpt_oss", num_key_value_heads=4, head_dim=64, num_local_experts=16, num_experts_per_tok=4, sliding_window=64),
+    "qwen3_next": dict(BASE, model_type="qwen3_next", num_key_value_heads=1, head_dim=64, moe_intermediate_size=64, num_experts=16, num_experts_per_tok=4,
+                       norm_topk_prob=True, shared_expert_intermediate_size=64, partial_rotary_factor=0.25, linear_conv_kernel_dim=4, linear_num_key_heads=4,
+                       linear_num_value_heads=8, linear_key_head_dim=32, linear_value_head_dim=32,
+                       layer_types=["linear_attention", "linear_attention", "full_attention"]),
 }
+OLD = ("qwen2", "deepseek_v3", "qwen3_moe")  # those that everything else is tested with
 
 
 class Portable(TorchOps):
     """TorchOps standing in for an already built FlashOps."""
+
+
+def alike(got, want) -> int:
+    """How many answers are the same, or part at a choice between two that are as good to bfloat16, which kernels may resolve differently."""
+    def same(a, b):
+        for x, y in zip(a, b):
+            if x.token != y.token:
+                scores = dict(y.top)
+                return x.token in scores and y.logprob - scores[x.token] < 0.07
+        return len(a) == len(b)
+
+    return sum(same(got.events[sid], want.events[sid]) for sid in want)
+
+
+class Answers(dict):
+    events: dict
 
 
 def generate(d, **kw):
@@ -38,11 +65,13 @@ def generate(d, **kw):
         for i in range(21):  # spans several batch and length buckets as sessions finish
             e.open(str(i), "x" if e.cfg.lora and i % 2 else None)
             e.edit(str(i), Edit(append=[rng.randrange(500) for _ in range(rng.randrange(1, 300))],
-                                generate=SamplingParams(max_tokens=rng.randrange(5, 40))))
-        out = {}
+                                generate=SamplingParams(max_tokens=rng.randrange(5, 40), logprobs=3)))
+        out = Answers()
+        out.events = {}
         while e.has_work:
             for ev in e.step():
                 out.setdefault(ev.sid, []).append(ev.token)
+                out.events.setdefault(ev.sid, []).append(ev)
         return out, e.runner
     finally:
         e.shut_down()
@@ -54,8 +83,7 @@ def test_graphs_and_ranks_match_eager(family, tmp_path):
     want, _ = generate(tmp_path, cuda_graphs=False)
     got, runner = generate(tmp_path)
     assert runner.graphs.graphs
-    same = sum(got[sid] == want[sid] for sid in want)
-    assert same >= len(want) - 2, same  # bfloat16 ties may resolve differently between kernels
+    assert alike(got, want) >= len(want) - 1
     if torch.cuda.device_count() > 1:
         ranks, runner = generate(tmp_path, tensor_parallel=2)
         assert runner.model.push  # not NCCL
@@ -64,7 +92,7 @@ def test_graphs_and_ranks_match_eager(family, tmp_path):
                 like = want if not kw.get("quantize") else generate(tmp_path, cuda_graphs=False, quantize=True)[0]
                 split, _ = generate(tmp_path, tensor_parallel=2, expert_parallel=True, **kw)
                 assert sum(split[sid][0] == like[sid][0] for sid in want) >= len(want) - 2
-        if torch.cuda.device_count() > 3:
+        if torch.cuda.device_count() > 3 and family != "qwen3_next":
             for kw in ({}, {"expert_parallel": True}) if family == "deepseek_v3" else ({}, {"speculative": 3}):
                 for answer, prefill, groups in ((2, 2, 1), (1, 2, 1), (2, 1, 2)) if not kw else ((2, 2, 1), (2, 1, 1)):
                     split, _ = generate(tmp_path, tensor_parallel=answer, prefill_gpu=groups, prefill_size=prefill, local_prefill=40, **kw)
@@ -75,7 +103,7 @@ def test_graphs_and_ranks_match_eager(family, tmp_path):
         assert sum(ranks[sid][0] == want[sid][0] for sid in want) >= len(want) - 2
 
 
-@pytest.mark.parametrize("family", CONFIGS)
+@pytest.mark.parametrize("family", [f for f in CONFIGS if f != "qwen3_next"])  # whose keys stay on the GPU
 @pytest.mark.parametrize("ranks", [1, 2])
 def test_blocks_come_back_from_host_memory(family, ranks, tmp_path):
     if torch.cuda.device_count() < ranks:
@@ -102,6 +130,156 @@ def test_blocks_come_back_from_host_memory(family, ranks, tmp_path):
         e.shut_down()
 
 
+@pytest.mark.parametrize("family", [f for f in CONFIGS if f != "qwen3_next"])  # whose memory cannot be lent
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_new_weights_and_borrowed_memory(family, ranks, tmp_path):
+    """Graphs that were captured before have to work with the new weights, and after the memory was away."""
+    if ranks > torch.cuda.device_count():
+        pytest.skip("needs more GPUs")
+    cfg, dirs = ModelConfig.from_hf(CONFIGS[family]), [tmp_path / "a", tmp_path / "b"]
+    for i, d in enumerate(dirs):
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(CONFIGS[family]))
+        source, names = RandomWeights(cfg), Asked(RandomWeights(cfg))
+        source.noise = torch.randn(1 << 20, generator=torch.Generator().manual_seed(i)) * 0.02
+        Model(cfg, names, 2, 16, "cpu", torch.float32, 64)
+        save_file({n: source.get(n).clone() for n in names.names}, d / "model.safetensors")
+    prompt = [random.Random(0).randrange(500) for _ in range(100)]
+
+    def say(e, sid, **kw):
+        e.open(sid)
+        e.edit(sid, Edit(append=prompt, generate=SamplingParams(max_tokens=20, **kw)))
+        out = []
+        while e.has_work:
+            out += e.step()
+        return [ev.token for ev in out], out[0]
+
+    settings = dict(max_len=1024, num_blocks=300, max_batch=16, tensor_parallel=ranks)
+    want = []
+    for d in dirs:
+        e = Engine.load(str(d), EngineConfig(**settings))
+        want.append(say(e, "x")[0])
+        likely, state = say(e, "l", labels=(3, 4))[1].values, say(e, "h", embed=True)[1].values
+        e.shut_down()
+    assert want[0] != want[1]
+    e = Engine.load(str(dirs[0]), EngineConfig(**settings, sleep=True))
+    assert say(e, "a")[0] == want[0]
+    before = torch.cuda.mem_get_info(0)[0]
+    e.release()
+    size = sum(a.size for kind in e.runner.model.arenas.values() for a in kind)
+    assert torch.cuda.mem_get_info(0)[0] - before >= 0.9 * size > 0
+    e.restore()
+    assert say(e, "b")[0] == want[0]
+    e.update_from_disk(str(dirs[1]))
+    assert say(e, "c")[0] == want[1]
+    assert np.allclose(say(e, "l", labels=(3, 4))[1].values, likely, atol=0.05) and np.allclose(say(e, "h", embed=True)[1].values, state, atol=0.05)
+    e.release(keep=False)
+    e.restore()
+    e.update_from_disk(str(dirs[0]))
+    assert say(e, "d")[0] == want[0]
+    e.shut_down()
+
+
+def test_graphs_outlive_those_of_an_earlier_engine(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(CONFIGS["qwen2"]))
+
+    def say(e):
+        e.open("s")
+        e.edit("s", Edit(append=list(range(100)), generate=SamplingParams(max_tokens=10)))
+        out = []
+        while e.has_work:
+            out += [ev.token for ev in e.step()]
+        e.close("s")
+        return out
+
+    settings = EngineConfig(max_len=1024, num_blocks=300, max_batch=16, random_weights=True)
+    e = Engine.load(str(tmp_path), settings)
+    want = say(e)
+    e = Engine.load(str(tmp_path), settings)  # the first one is gone once this is there
+    torch.cuda.empty_cache()
+    assert say(e) == want
+
+
+def _train(port, world, gpu, path, queue):
+    """The trainer's side, as in OpenRLHF, verl and others."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from safetensors.torch import load_file
+    from torch.distributed import distributed_c10d as c10d
+    from torch.distributed.rendezvous import rendezvous
+
+    torch.cuda.set_device(gpu)
+    wait = timedelta(seconds=120)
+    store, _, _ = next(rendezvous(f"tcp://127.0.0.1:{port}", 0, world, timeout=wait))
+    group, _ = c10d._new_process_group_helper(world, 0, [], c10d.Backend("nccl"), c10d.PrefixStore("g", store), group_name="g", timeout=wait)
+    c10d._world.pg_group_ranks[group] = {i: i for i in range(world)}
+    weights = load_file(path + "/model.safetensors", device=f"cuda:{gpu}")
+    while (names := queue.get()) is not None:
+        for n in names:
+            dist.broadcast(weights[n], 0, group=group)
+        torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("ranks,leave", [(1, True), (2, True), (2, False)])
+def test_new_weights_from_a_trainer(ranks, leave, tmp_path):
+    """Sent from one more GPU with NCCL. The trainer leaves the group later than the server, which must not wait for it."""
+    import multiprocessing as mp
+    import socket
+
+    if ranks + 1 > torch.cuda.device_count():
+        pytest.skip("needs more GPUs")
+    cfg, dirs = ModelConfig.from_hf(CONFIGS["qwen3_moe"]), [tmp_path / "a", tmp_path / "b"]
+    for i, d in enumerate(dirs):
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(CONFIGS["qwen3_moe"]))
+        source, asked = RandomWeights(cfg), Asked(RandomWeights(cfg))
+        source.noise = torch.randn(1 << 20, generator=torch.Generator().manual_seed(i)) * 0.02
+        Model(cfg, asked, 2, 16, "cpu", torch.float32, 64)
+        weights = {n: source.get(n).clone() for n in asked.names}
+        save_file(weights, d / "model.safetensors")
+
+    def say(e, sid):
+        e.open(sid)
+        e.edit(sid, Edit(append=list(range(100)), generate=SamplingParams(max_tokens=20)))
+        out = []
+        while e.has_work:
+            out += [ev.token for ev in e.step()]
+        return out
+
+    settings = dict(max_len=1024, num_blocks=300, max_batch=16, tensor_parallel=ranks)
+    e = Engine.load(str(dirs[1]), EngineConfig(**settings))
+    want = say(e, "x")
+    e.shut_down()
+    e = Engine.load(str(dirs[0]), EngineConfig(**settings, sleep=True))
+    assert say(e, "a") != want
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    trainer = ctx.Process(target=_train, args=(port, ranks + 1, ranks, str(dirs[1]), queue), daemon=True)
+    trainer.start()
+    try:
+        e.join_group("g", "127.0.0.1", port, 1, ranks + 1, "nccl")
+        e.release(keep=False)
+        e.restore()
+        names = sorted(weights)
+        for part in (names[::2], names[1::2]):
+            assert not e.has_work
+            queue.put(part)
+            e.update_from_group("g", part, [str(weights[n].dtype) for n in part], [list(weights[n].shape) for n in part])
+        assert say(e, "b") == want
+        if leave:
+            e.leave_group("g")
+            assert say(e, "c") == want
+        e.shut_down()
+    finally:
+        queue.put(None)
+        trainer.join(20)
+        trainer.terminate()
+
+
 @pytest.mark.parametrize("kv_heads", [8, 32])
 def test_wide_attention(kv_heads, tmp_path):
     """The attention kernels need more scratch space than for the small models above."""
@@ -119,6 +297,10 @@ def test_features_match_eager(feature, family, tmp_path, monkeypatch):
     if feature == "prefill_gpu" and torch.cuda.device_count() < 2:
         pytest.skip("needs two GPUs")
     config = dict(CONFIGS[family])
+    if family == "qwen3_next" and feature in ("lora", "speculative", "prefill_gpu"):
+        pytest.skip("models with states do without")
+    if feature in ("mtp", "eagle") and family not in OLD:
+        pytest.skip("only drafts of these are known")
     if feature == "mtp":
         if family == "qwen3_moe":
             pytest.skip("has no such layer")
@@ -145,6 +327,7 @@ def test_features_match_eager(feature, family, tmp_path, monkeypatch):
         kw = {"prefill_gpu": torch.cuda.device_count() - 1, "local_prefill": 40}
     if feature == "lora":
         shapes, r = RandomWeights(read_config(tmp_path)), 4
+        torch.manual_seed(1)  # how many choices are ties, which kernels may resolve differently, depends on the adapter
         tensors = {}
         for i in range(shapes.cfg.num_layers):
             names = ("q_proj", "k_proj", "v_proj") if family != "deepseek_v3" else ("q_a_proj", "q_b_proj", "kv_b_proj")
@@ -169,7 +352,7 @@ def test_features_match_eager(feature, family, tmp_path, monkeypatch):
     monkeypatch.setattr(Runner, "speculate", both)
     got, _ = generate(tmp_path, **kw)
     assert feature != "eagle" or len(guesses) > 40 and sum(guesses) / len(guesses) > 0.95, guesses
-    assert sum(got[sid] == want[sid] for sid in want) >= len(want) - 3
+    assert alike(got, want) >= len(want) - 2
     if feature in ("quantize", "lora"):
         assert generate(tmp_path)[0] != want
 
@@ -183,8 +366,9 @@ def test_int4_product(n, keep, shape):
     dense = (q.q.unflatten(1, (-1, q.group)).float() - 8) * q.scale[..., None] + q.shift[..., None]
     x = torch.randn(n, shape[1], device="cuda").bfloat16()
     want = x.float() @ dense.flatten(1).T
-    got = x @ Int4Matrix(q, torch.device("cuda"), torch.bfloat16, keep)
-    assert (got.float() - want).norm() < 0.01 * want.norm()
+    matrix, bias = Int4Matrix(q, torch.device("cuda"), torch.bfloat16, keep), torch.randn(shape[0], device="cuda").bfloat16() * 9
+    for got, want in ((x @ matrix, want), (matrix.plus(x, bias), want + bias.float())):
+        assert (got.float() - want).norm() < 0.01 * want.norm()
 
 
 @pytest.mark.parametrize("n,k,E,BM", [(2, 3, 5, 16), (16, 8, 128, 16), (64, 8, 100, 16), (512, 8, 160, 64), (511, 8, 3, 64)])
@@ -249,18 +433,20 @@ def test_flashinfer_matches_torch(family):
     cfg = ModelConfig.from_hf(CONFIGS[family])
     results = []
     for portable in (True, False):
-        model = Model(cfg, RandomWeights(cfg), 400, 16, "cuda", torch.bfloat16, 1024)
+        model = Model(cfg, RandomWeights(cfg), 400, 16, "cuda", torch.bfloat16, 1024, num_states=12)
         assert model.ops.graphs
         if portable:
             model.ops.__class__ = Portable
             for name in ("choose", "experts", "moe_graph_limit"):
                 vars(model.ops).pop(name, None)
-            model.ops._rope_table(*model.ops.table.chunk(2, -1))
+            for name in ("table", "near_table"):
+                if name in vars(model.ops):
+                    setattr(model.ops, name, model.ops._make_table(*getattr(model.ops, name).chunk(2, -1)))
         runner = Runner(model, 8, cuda_graphs=not portable)
         rng, lens = random.Random(1), [0] * 5
         blocks = [list(range(1 + 60 * i, 61 + 60 * i)) for i in range(5)]
         out = []
-        for new in ([130, 1, 16, 77, 300], [17, 40, 1, 16, 3], [1] * 5, [1, 9, 1, 1, 2], [1] * 5):
+        for turn, new in enumerate(([130, 1, 16, 77, 300], [17, 40, 1, 16, 3], [1] * 5, [1, 9, 1, 1, 2], [1] * 5)):
             tokens, pos, slots, table = [], [], [], []
             for i, n in enumerate(new):
                 span = range(lens[i], lens[i] + n)
@@ -270,8 +456,10 @@ def test_flashinfer_matches_torch(family):
                 lens[i] += n
                 table += blocks[i][:-(-lens[i] // 16)]
             i32 = torch.int32
+            here = [[1 + i + 5 * (t % 2) if t >= 0 else 0 for i in range(5)] for t in (turn - 1, turn)]
+            cells = [torch.tensor(here, dtype=i32)] if model.states else []
             out.append(runner.run([torch.tensor(tokens, dtype=i32), torch.tensor(pos, dtype=i32), torch.tensor(slots),
-                                   torch.tensor(new, dtype=i32), torch.tensor(table, dtype=i32)]).float().clone())
+                                   torch.tensor(new, dtype=i32), torch.tensor(table, dtype=i32), *cells]).float().clone())
         results.append(out)
     for step, (a, b) in enumerate(zip(*results)):
         error = ((a - b).norm(dim=-1) / a.norm(dim=-1)).max().item()
@@ -450,3 +638,131 @@ def test_vjepa_streams(tmp_path, streaming):
     assert a.keys() == b.keys() and len(a) == 60
     for k in a:
         assert (a[k] - b[k]).norm() < 0.05 * b[k].norm(), k
+
+
+@pytest.mark.parametrize("family", ["qwen2.5-vl", "qwen3-vl", "internvl", "mistral3", "pixtral", "llava", "gemma3", "qwen3.5", "qwen3.5-moe", "qwen3-vl-moe"])
+def test_images_by_graph_and_on_several_gpus(family):
+    from test_sights import checkpoint
+    from test_vision import image, png
+
+    from duplex_infer.vision import Eyes
+
+    d = checkpoint(family, wide=True)[1]
+    rng, eyes, states = random.Random(0), Eyes.of(d, 300), family.startswith("qwen3.5")
+    seen = [eyes.look(png(image(i, 40 + 11 * i, 120 - 9 * i))).pictures[0] for i in range(8)]
+    prompts = [([rng.randrange(200) for _ in range(rng.randrange(1, 90))], rng.sample(seen, rng.randrange(3)), rng.randrange(1, 60)) for _ in range(24)]
+
+    def answers(**kw):
+        e = Engine.load(d, EngineConfig(**{**dict(max_len=1024, num_blocks=2000, image_tokens=700, **({"num_states": 400} if states else {})), **kw}))
+        for i, (words, pics, more) in enumerate(prompts):
+            e.open(str(i))
+            e.edit(str(i), Edit(append=words + [t for p in pics for t in (201, *p.tokens, 202)] + words[:more], pictures=pics,
+                                generate=SamplingParams(max_tokens=12, ignore_eos=True, logprobs=0)))
+        out = {}
+        while e.has_work:
+            for ev in e.step():
+                out.setdefault(ev.sid, []).append(ev)
+        runner = getattr(e.runner, "local", e.runner)
+        graphs = bool(runner.graphs and runner.graphs.graphs)  # not the graphs: they would keep the communicator from ending
+        e.shut_down()
+        return out, graphs
+
+    want, _ = answers(cuda_graphs=False, dtype=torch.float32, device="cpu")
+    kinds = [{"cuda_graphs": False}, {}] + ([{"tensor_parallel": 2}] + [{"prefill_gpu": 1, "local_prefill": 40}] * (not states) if torch.cuda.device_count() > 1 else [])
+    for kw in kinds:
+        got, graphs = answers(**kw)
+        assert kw.get("cuda_graphs") is False or graphs
+        off = [abs(got[sid][0].logprob - want[sid][0].logprob) for sid in want]
+        assert sum(off) / len(off) < 0.02 and max(off) < 0.1, (kw, off)
+
+
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_keys_come_back_from_disk(ranks, tmp_path):
+    if ranks > torch.cuda.device_count():
+        pytest.skip("needs more GPUs")
+    (tmp_path / "config.json").write_text(json.dumps(CONFIGS["qwen2"]))
+    rng = random.Random(0)
+    logs = [[rng.randrange(500) for _ in range(600)] for _ in range(8)]
+
+    def answers():
+        e = Engine.load(tmp_path, EngineConfig(max_len=1024, num_blocks=100, random_weights=True, tensor_parallel=ranks, host_kv_gb=0.02, disk_kv=str(tmp_path / "kv")))
+        out = {}
+        for turn in range(2):
+            for i, log in enumerate(logs):
+                e.open(f"{turn}-{i}")
+                e.edit(f"{turn}-{i}", Edit(append=log, generate=SamplingParams(max_tokens=8)))
+        while e.has_work:
+            for ev in e.step():
+                assert ev.token is not None
+                out.setdefault(ev.sid, []).append(ev.token)
+        for sid in out:
+            e.close(sid)
+        while e.has_work:
+            e.step()
+        e.shut_down()
+        return out, e.stats
+
+    first, _ = answers()
+    second, stats = answers()
+    assert stats["disk_hit_tokens"] >= 8 * 500
+    assert sum(first[sid] == second[sid] for sid in first) >= len(first) - 2
+
+
+def test_adapters_are_loaded_under_graphs(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(CONFIGS["qwen2"]))
+    for i, name in enumerate("ab"):
+        tensors = {f"base_model.model.model.layers.{n}.self_attn.o_proj.lora_{x}.weight": torch.randn(3, 512, generator=torch.Generator().manual_seed(i)).view(
+            (3, 512) if x == "A" else (512, 3)) * 0.1 for n in range(3) for x in "AB"}
+        (tmp_path / name).mkdir()
+        save_file({k: v.contiguous() for k, v in tensors.items()}, tmp_path / name / "adapter_model.safetensors")
+        (tmp_path / name / "adapter_config.json").write_text(json.dumps({"r": 3, "lora_alpha": 3}))
+
+    def run(e, *names):
+        for name in names:
+            e.open(str(name), name)
+            e.edit(str(name), Edit(append=list(range(100)), generate=SamplingParams(max_tokens=16)))
+        out = {}
+        while e.has_work:
+            for ev in e.step():
+                out.setdefault(ev.sid, []).append(ev.token)
+        for name in names:
+            e.close(str(name))
+        return out
+
+    options = dict(max_len=1024, num_blocks=500, random_weights=True)
+    e = Engine.load(tmp_path, EngineConfig(**options, lora={x: str(tmp_path / x) for x in "ab"}, cuda_graphs=False))
+    want = run(e, None, "a", "b")
+    e = Engine.load(tmp_path, EngineConfig(**options, lora_slots=1, lora_rank=4))
+    assert len({tuple(x) for x in want.values()}) == 3
+    for name in "ab":
+        e.load_adapter(name, str(tmp_path / name))
+        got = run(e, None, name)
+        assert got["None"][:4] == want["None"][:4] and got[name][:4] == want[name][:4]
+        e.unload_adapter(name)
+
+
+@pytest.mark.parametrize("K,V,heads,share", [(16, 16, 4, 1), (128, 128, 8, 2)])
+def test_delta_rule_in_one_go(K, V, heads, share):
+    """The kernels against PyTorch's operations, for rows of any length and cells that rows share or keep to themselves."""
+    from duplex_infer import delta
+    from duplex_infer.recurrent import States, Turn
+
+    torch.manual_seed(0)
+    C, back, cells = 2 * heads // share * K + heads * V, 3, 12
+    s = States.__new__(States)
+    s.exact = torch.float32
+    w = {"mix": torch.randn(64, C + heads * V + 2 * heads, device="cuda").bfloat16() / 8, "conv": torch.randn(C, back + 1, device="cuda").bfloat16() / 2,
+         "decay": -torch.rand(heads, device="cuda"), "decay_bias": torch.randn(heads, device="cuda"), "out_norm": torch.rand(V, device="cuda").bfloat16() + 0.5}
+    memory, recent = torch.randn(1, cells, heads, K, V, device="cuda") / 9, torch.randn(1, cells, C, back, device="cuda").bfloat16()
+    for lens in ([1] * 5, [1, 2, 3, 1, 4], [70, 1, 130, 2, 64], [600, 1, 65, 257, 256]):
+        lens = torch.tensor(lens, dtype=torch.int32)
+        where = torch.tensor([[0, 0, 3, 4, 5], [6, 7, 3, 4, 8]])
+        h, out = torch.randn(int(lens.sum()), 64, device="cuda").bfloat16(), []
+        h[len(h) // 2:] = h[-1]  # as where an image is white: the same keys, over and over
+        for kind in (Turn, delta.Rows):
+            s.memory, s.recent = memory.clone(), recent.clone()
+            out.append((s.run(h, w, 0, kind(lens, where, torch.device("cuda")), 1e-6), s.memory, s.recent))
+        for a, b in zip(*out):
+            assert (a.float() - b.float()).norm() < 0.02 * b.float().norm()
+        assert torch.equal(out[0][2], out[1][2]) and torch.equal(out[1][1][:, [0, 1, 2, 9]], memory[:, [0, 1, 2, 9]])
+        memory, recent = out[1][1:]

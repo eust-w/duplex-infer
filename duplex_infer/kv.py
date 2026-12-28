@@ -7,7 +7,11 @@ from array import array
 
 
 def chain_hash(prev: bytes, tokens) -> bytes:
-    return blake2b(prev + array("q", tokens).tobytes(), digest_size=16).digest()
+    try:
+        data = array("q", tokens).tobytes()
+    except OverflowError:  # parts of pictures, see vision.py
+        data = repr(tokens).encode()
+    return blake2b(prev + data, digest_size=16).digest()
 
 
 class BlockPool:
@@ -25,10 +29,24 @@ class BlockPool:
         self.by_hash: dict[bytes, int] = {}
         self.lru: OrderedDict[int, None] = OrderedDict()  # ref == 0 but still cached
         self.host: HostCache | None = None  # where blocks go that lose their place here
+        self.lasting = None  # a Catalog, if what sessions leave behind shall be written to disk
 
     @property
     def available(self) -> int:
         return len(self.free) + len(self.lru)
+
+    def clear(self) -> None:
+        """Forgets everything, also what is in use."""
+        host, lasting = self.host, self.lasting
+        self.__init__(self.num_blocks)
+        self.host, self.lasting = host, lasting
+
+    def forget_cached(self) -> None:
+        """Forgets what nobody uses at the moment, and offers nothing that is in use to others."""
+        self.free += self.lru
+        self.lru.clear()
+        self.hash_of.clear()
+        self.by_hash.clear()
 
     def alloc(self) -> int:
         if self.free:
@@ -44,8 +62,10 @@ class BlockPool:
     def release(self, b: int) -> None:
         self.ref[b] -= 1
         if self.ref[b] == 0:
-            if b in self.hash_of:
+            if h := self.hash_of.get(b):
                 self.lru[b] = None
+                if self.lasting and h not in self.lasting.names and h not in self.host.slot_of:
+                    self.host.save(b, h)
             else:
                 self.free.append(b)
 
@@ -77,6 +97,7 @@ class HostCache:
     """
 
     def __init__(self, slots: int):
+        self.slots = slots
         self.free = list(range(slots - 1, -1, -1))
         self.slot_of: OrderedDict[bytes, int] = OrderedDict()
         self.saves: list[tuple[int, int]] = []  # block, slot
@@ -96,6 +117,30 @@ class HostCache:
                 self.free.append(self.slot_of.pop(oldest))
             self.slot_of[h] = self.free.pop()
             self.saves.append((block, self.slot_of[h]))
+
+    def reserve(self, n: int) -> list[int]:
+        """Slots to be filled from elsewhere, or none if there are not as many."""
+        spare = [k for k in self.slot_of if not self.held[k]][:max(0, n - len(self.free))]
+        if len(self.free) + len(spare) < n:
+            return []
+        self.free += [self.slot_of.pop(k) for k in spare]
+        slots = [self.free.pop() for _ in range(n)]
+        self.saves = [(b, slot) for b, slot in self.saves if slot not in slots]
+        return slots
+
+    def fill(self, slots: list[int], names: list[bytes], good: bool) -> None:
+        """What was reserved holds these now, or nothing."""
+        for slot, h in zip(slots, names):
+            if good and h not in self.slot_of:
+                self.slot_of[h] = slot
+            else:
+                self.free.append(slot)
+
+    def names(self, saves) -> list[bytes | None]:
+        """What these leave in their slots; None if a later one writes over it."""
+        whose = {slot: h for h, slot in self.slot_of.items()}
+        last = {slot: i for i, (_, slot) in enumerate(saves)}
+        return [whose.get(slot) if last[slot] == i else None for i, (_, slot) in enumerate(saves)]
 
     def hold(self, h: bytes) -> bool:
         """Whether there is a copy; it then stays until loaded or released."""

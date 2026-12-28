@@ -86,11 +86,78 @@ def test_adapters_share_a_batch(tmp_path, ranks, by_expert, family, every, some)
             e.runner.close()
 
 
-def test_unsupported_adapter_is_refused(tmp_path):
+def test_an_adapter_may_change_only_some_projections(tmp_path):
+    hf, d = checkpoint("qwen2")
+    merged = make_adapter(hf, tmp_path / "a", 2, PROJECTIONS[:1] + PROJECTIONS[5:6], 1)
+    e = load(d, lora={"a": str(tmp_path / "a")})
+    e.open("x", "a")
+    e.edit("x", Edit(append=list(range(20)), generate=SamplingParams(max_tokens=12)))
+    assert drain(e)["x"] == hf_greedy(merged, list(range(20)), 12) != hf_greedy(hf, list(range(20)), 12)
+
+
+@pytest.mark.parametrize("options", [{}, {"tensor_parallel": 2}, {"prefill_gpu": 1, "local_prefill": 16}, {"sleep": True}], ids=str)
+@pytest.mark.parametrize("family,every", [("qwen2", PROJECTIONS), ("deepseek-v3", LATENT), ("glm4-moe", PROJECTIONS + LATENT[-3:]), ("phi3", ("self_attn.qkv_proj", "mlp.gate_up_proj"))])
+def test_adapters_come_and_go(tmp_path, family, every, options):
+    hf, d = checkpoint(family)
+    models = {name: make_adapter(hf, tmp_path / name, r, every, i) for i, (name, r) in enumerate({"a": 2, "b": 3, "c": 1, "big": 5}.items())}
+    models[None] = hf
+    path, prompt = {k: str(tmp_path / str(k)) for k in models}, list(range(40))
+    e = load(d, lora={"a": path["a"]}, lora_slots=1, lora_rank=3, **options)
+
+    def ask(*names):
+        for name in names:
+            e.open(str(name), name)
+            e.edit(str(name), Edit(append=prompt, generate=SamplingParams(max_tokens=10)))
+        assert drain(e) == {str(name): hf_greedy(models[name], prompt, 10) for name in names}
+        for name in names:
+            e.close(str(name))
+
+    try:
+        ask(None, "a")
+        e.open("live", "a")
+        e.edit("live", Edit(append=prompt, generate=SamplingParams(max_tokens=30)))
+        for _ in range(5):
+            e.step()
+        e.load_adapter("b", path["b"])  # in the middle of an answer
+        assert drain(e)["live"][-10:] == hf_greedy(models["a"], prompt, 30)[-10:]
+        ask(None, "a", "b")
+        for name, why in (("b", "already"), ("big", "rank 5"), ("c", "no room")):
+            with pytest.raises(ValueError, match=why):
+                e.load_adapter(name, path[name])
+        with pytest.raises(ValueError, match="still use"):
+            e.unload_adapter("a")
+        e.close("live")
+        e.unload_adapter("a")
+        with pytest.raises(ValueError, match="no adapter"):
+            e.open("x", "a")
+        e.load_adapter("c", path["c"])  # where a was: keys computed with that must not be used
+        ask("c", None, "b")
+        if options.get("sleep"):
+            e.release()
+            with pytest.raises(ValueError, match="released"):
+                e.unload_adapter("c")
+            e.restore()
+            e.update_from_disk(d)  # adapters stay
+            ask("c", None, "b")
+    finally:
+        e.shut_down()
+
+
+def test_unsupported_adapters_are_refused(tmp_path):
     hf, d = checkpoint("qwen2")
     make_adapter(hf, tmp_path / "a", 2, PROJECTIONS[:1], 1)
-    with pytest.raises(ValueError, match="k_proj"):
-        load(d, lora={"a": str(tmp_path / "a")})
+    good = load_file(tmp_path / "a" / "adapter_model.safetensors")
+    key = next(iter(good))
+    for i, (bad, why) in enumerate((({k: v for k, v in good.items() if k != key}, "half"), ({**good, key: good[key][:, :5]}, "another model"),
+                                    ({**good, "base_model.model.lm_head.lora_A.weight": torch.zeros(2, 48)}, "not supported"))):
+        (tmp_path / str(i)).mkdir()
+        save_file({k: v.contiguous() for k, v in bad.items()}, tmp_path / str(i) / "adapter_model.safetensors")
+        (tmp_path / str(i) / "adapter_config.json").write_text((tmp_path / "a" / "adapter_config.json").read_text())
+        with pytest.raises(ValueError, match=why):
+            load(d, lora={"a": str(tmp_path / str(i))})
+    e = load(d)
+    with pytest.raises(ValueError, match="max-loaded-loras"):
+        e.load_adapter("a", str(tmp_path / "a"))
 
 
 def test_quantization_error_is_half_a_step():

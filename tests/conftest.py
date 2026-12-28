@@ -1,10 +1,29 @@
+"""TEST_DEVICE=mps pytest tests runs what the other tests check on the CPU, in double precision, on that device instead."""
+import dataclasses
 import json
+import os
 
 import pytest
 import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 
 SPECIAL = ["<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>"]
+
+
+if DEVICE := os.environ.get("TEST_DEVICE"):
+    from duplex_infer import Engine
+
+    load = Engine.load.__func__
+
+    def elsewhere(cls, model_dir, cfg):
+        if cfg.tensor_parallel > 1 or cfg.prefill_gpu or getattr(cfg, "nodes", 1) > 1:
+            pytest.skip("needs several devices")
+        if cfg.sleep and DEVICE != "cuda":
+            pytest.skip("only CUDA gives memory back")
+        dtype = torch.float32 if cfg.dtype == torch.float64 else cfg.dtype
+        return load(cls, model_dir, dataclasses.replace(cfg, device=DEVICE, dtype=dtype))
+
+    Engine.load = classmethod(elsewhere)
 
 
 @pytest.fixture(scope="session")

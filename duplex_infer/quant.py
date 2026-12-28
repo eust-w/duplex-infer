@@ -24,8 +24,18 @@ except ImportError:
 
 GROUP = 64  # inputs per scale when quantizing here
 FEW = 8  # tokens up to which PyTorch's kernel is best...
-SOME = 48  # ...and up to which the kernel here beats unpacking the matrix
+SOME = 48  # ...and up to which the kernel here beats unpacking the matrix...
+MORE = 64, 1 << 24  # ...or, for matrices with more weights than that, up to so many
 WIDE = 128  # outputs that one block of the unpacking kernel handles
+
+
+def mxfp4(blocks, scales, dtype):
+    """[experts, in, out] weights from the format of gpt-oss: [experts, out, in / 32, 16] with two 4-bit floats to a byte,
+    lowest first, and the exponent that 32 of them share."""
+    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32, device=blocks.device)
+    digits = torch.stack((blocks & 15, blocks >> 4), -1).flatten(-2).long()
+    out = torch.ldexp(torch.cat((values, -values))[digits], (scales.int() - 127)[..., None])  # exact, also in bfloat16
+    return out.to(dtype).flatten(2).transpose(1, 2).contiguous()
 
 
 class Int4:
@@ -107,21 +117,35 @@ class Int4Matrix:
     def __rmatmul__(self, h):
         if self.packed is not None and len(h) <= FEW:
             return torch._weight_int4pack_mm(h.contiguous(), self.packed, self.group, self.scales)
-        if self.dense is None and len(h) <= SOME and not self.group % 64:
-            return self._product(h.contiguous())
+        if self._direct(h):
+            return self._product(h.contiguous(), None)
         return h @ (self._unpacked(self.scratch[h.device]) if self.dense is None else self.dense)
 
-    def _product(self, h):
+    def plus(self, h, bias):
+        """h @ self + bias, in as many launches as without."""
+        if len(h) > FEW and self._direct(h):
+            return self._product(h.contiguous(), bias)
+        return h @ self + bias
+
+    def _direct(self, h):
+        most = MORE[0] if self.shape[0] * self.shape[1] > MORE[1] else SOME
+        return self.dense is None and len(h) <= most and not self.group % 64
+
+    def _product(self, h, bias):
         (K, N), M = self.shape, len(h)
-        # Splitting the inputs as well occupies more of the GPU.
-        parts = min(16, max(4, -(-800 * 64 // N)), max(1, K // 128))
-        per = -(-K // parts // 64) * 64
+        # Splitting the inputs as well occupies more of the GPU. Measured on an A800, for matrices of 1.5B and 7B models.
+        if self.group % 128:
+            block, parts = 64, min(16, max(4, -(-800 * 64 // N)), max(1, K // 128))
+        else:  # a group's scales are loaded once for all of a block
+            block, parts = 128, min(16 if K > 8000 else 4 if N > 30000 else 8, max(1, K // 128))
+        per = -(-K // parts // block) * block
         parts, rows = -(-K // per), 16 if M <= 16 else 32 if M <= 32 else 64
         sums, out = h.new_empty((parts, M, N), dtype=torch.float32), h.new_empty(M, N)
         # Pipelining the loads (num_stages) makes this a third slower.
-        _multiply[(-(-M // rows), -(-N // 64), parts)](
-            h, self.packed, self.scales, sums, M, K, N, per, rows, 64, 64, self.group, num_warps=4, num_stages=1)
-        _add[(-(-M * N // 1024),)](sums, out, M * N, parts, 1024)
+        _multiply[(-(-M // rows), -(-N // block), parts)](
+            h, self.packed, self.scales, sums, M, K, N, per, rows, block, block, self.group,
+            num_warps=8 if block > 64 and M > 32 else 4, num_stages=1)
+        _add[(-(-M * N // 1024),)](sums, out if bias is None else bias, out, M * N, N, parts, bias is not None, 1024)
         return out
 
     def _unpacked(self, buffer):
@@ -231,11 +255,13 @@ if triton:
         tl.store(sums + (part * M + m[:, None]) * N + n[None, :], y, mask=rows[:, None] & columns[None, :])
 
     @triton.jit
-    def _add(sums, out, size, parts: tl.constexpr, wide: tl.constexpr):
+    def _add(sums, bias, out, size, N, parts: tl.constexpr, biased: tl.constexpr, wide: tl.constexpr):
         i = tl.program_id(0) * wide + tl.arange(0, wide)
         y = tl.zeros((wide,), dtype=tl.float32)
         for part in tl.static_range(parts):
             y += tl.load(sums + part * size + i, mask=i < size, other=0.0)
+        if biased:
+            y += tl.load(bias + i % N).to(tl.float32)
         tl.store(out + i, y.to(out.dtype.element_ty), mask=i < size)
 
     @triton.jit

@@ -14,8 +14,10 @@ cuda = ["flashinfer-python", "triton"]
 fast = ["uvloop", "orjson"]
 structured = ["xgrammar"]
 voice = ["sentencepiece", "sphn"]
+images = ["pillow"]
+videos = ["pillow", "av"]
 # The tests also use moshi, which asks for an older huggingface-hub than transformers 5: pip install --no-deps moshi
-dev = ["pytest", "transformers>=5", "xgrammar", "einops", "openai[realtime]", "torchvision", "pillow", "scipy"]
+dev = ["pytest", "transformers>=5", "xgrammar", "einops", "openai[realtime]", "anthropic", "torchvision", "pillow", "scipy", "av", "soundfile"]
 
 [project.scripts]
 duplex-infer = "duplex_infer.server:main"

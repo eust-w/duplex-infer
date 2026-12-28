@@ -7,12 +7,16 @@ import socket
 import tempfile
 import threading
 import time
+from collections import Counter
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV2Config, DeepseekV2ForCausalLM, DeepseekV3Config, DeepseekV3ForCausalLM
-from transformers import LlamaConfig, LlamaForCausalLM, Qwen2Config, Qwen2ForCausalLM
+from transformers import Gemma3ForCausalLM, Gemma3TextConfig, GptOssConfig, GptOssForCausalLM, MiniMaxM2Config, MiniMaxM2ForCausalLM
+from transformers import Glm4Config, Glm4ForCausalLM, Glm4MoeConfig, Glm4MoeForCausalLM
+from transformers import LlamaConfig, LlamaForCausalLM, MistralConfig, MistralForCausalLM, Phi3Config, Phi3ForCausalLM, Qwen2Config, Qwen2ForCausalLM
+from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM, Qwen3NextConfig, Qwen3NextForCausalLM
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from duplex_infer import Edit, Engine, EngineConfig, SamplingParams
@@ -35,6 +39,28 @@ FAMILIES = {
     "qwen3-moe": lambda: Qwen3MoeForCausalLM(Qwen3MoeConfig(
         **{**KW, "num_hidden_layers": 4}, head_dim=16, num_experts=8, num_experts_per_tok=3, moe_intermediate_size=24,
         norm_topk_prob=True, mlp_only_layers=[1])),
+    "mistral": lambda: MistralForCausalLM(MistralConfig(**KW, head_dim=16, sliding_window=20)),
+    "phi3": lambda: Phi3ForCausalLM(Phi3Config(**KW, pad_token_id=0, partial_rotary_factor=0.5)),
+    "glm4": lambda: Glm4ForCausalLM(Glm4Config(**KW, head_dim=16, attention_bias=True, pad_token_id=0)),
+    "glm4-moe": lambda: Glm4MoeForCausalLM(Glm4MoeConfig(
+        **{**KW, "num_hidden_layers": 3}, head_dim=16, moe_intermediate_size=24, n_routed_experts=8, num_experts_per_tok=3, n_shared_experts=1,
+        first_k_dense_replace=1, attention_bias=True, use_qk_norm=True)),
+    "gemma3": lambda: Gemma3ForCausalLM(Gemma3TextConfig(
+        **{**KW, "num_hidden_layers": 4}, head_dim=16, sliding_window=12, query_pre_attn_scalar=24,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+        rope_parameters={"sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+                         "full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1000000.0}})),
+    "minimax-m2": lambda: MiniMaxM2ForCausalLM(MiniMaxM2Config(
+        **KW, head_dim=16, num_local_experts=8, num_experts_per_tok=3, rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5})),
+    "gpt-oss": lambda: GptOssForCausalLM(GptOssConfig(**KW, head_dim=16, num_local_experts=8, num_experts_per_tok=3, sliding_window=12, rope_parameters={
+        "rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "truncate": False, "original_max_position_embeddings": 64, "rope_theta": 150000.0})),
+    "qwen2-moe": lambda: Qwen2MoeForCausalLM(Qwen2MoeConfig(
+        **KW, num_experts=8, num_experts_per_tok=3, moe_intermediate_size=24, shared_expert_intermediate_size=40, norm_topk_prob=False)),
+    "qwen3-next": lambda: Qwen3NextForCausalLM(Qwen3NextConfig(
+        **{**KW, "num_hidden_layers": 4}, head_dim=16, num_experts=8, num_experts_per_tok=3, moe_intermediate_size=24, shared_expert_intermediate_size=24,
+        linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=8, linear_value_head_dim=8, mlp_only_layers=[1],
+        layer_types=["linear_attention", "linear_attention", "full_attention", "linear_attention"],
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25})),
     "llama3": lambda: LlamaForCausalLM(LlamaConfig(**KW, rope_parameters=dict(LLAMA3))),
     "deepseek-v2-lite": lambda: DeepseekV2ForCausalLM(DeepseekV2Config(
         **MLA, q_lora_rank=None, topk_method="greedy", routed_scaling_factor=1.0,
@@ -86,8 +112,8 @@ def drain(engine, limit=5000, until=lambda: False):
         if not engine.has_work or until():
             return out
         events = engine.step()
-        if not events and engine.away:
-            time.sleep(0.002)  # another machine is computing
+        if not events and (engine.away or engine.fetching):
+            time.sleep(0.002)  # another machine is computing, or the disk is read
         for ev in events:
             assert ev.token is not None, ev
             out.setdefault(ev.sid, []).append(ev.token)
@@ -111,6 +137,11 @@ def check_pool(engine):
         assert pool.ref[b] == used.get(b, 0)
         assert (b in pool.free) + (b in pool.lru) + (b in used) == 1
     assert {h: b for b, h in pool.hash_of.items()} == pool.by_hash
+    if cells := engine.cells:
+        used = Counter(c for s in engine.sessions.values() for c in (s.cell, *s.kept.values()) if c)
+        for c in range(1, cells.num_blocks):
+            assert cells.ref[c] == used[c] and (c in cells.free) + (c in cells.lru) + (c in used) == 1
+        assert not engine.runner.model.states.memory[:, 0].any() and {h: b for b, h in cells.hash_of.items()} == cells.by_hash
 
 
 @pytest.mark.parametrize("family", FAMILIES)
@@ -129,12 +160,13 @@ def test_batched_generation_matches_transformers(family):
 
 @pytest.mark.parametrize("speculative,prefill_gpu", [(0, 0), (6, 0), (0, 1), (6, 1), (0, 2)])
 @pytest.mark.parametrize("seed", range(6))
-@pytest.mark.parametrize("num_blocks,host", [(200, 0), (14, 0), (14, 5), (14, 100)])  # roomy / constant eviction and preemption
-def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, host, speculative, prefill_gpu, monkeypatch):
+@pytest.mark.parametrize("num_blocks,host,disk", [(200, 0, False), (14, 0, False), (14, 5, False), (14, 100, False), (14, 5, True)])  # roomy / constant eviction and preemption
+def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, host, disk, speculative, prefill_gpu, monkeypatch, tmp_path, family="qwen2", states=None):
     """Whatever edits happened, each token equals greedy decoding of the final log."""
-    hf, e = make(num_blocks=num_blocks, prefill_budget=24, speculative=speculative, prefill_gpu=prefill_gpu, local_prefill=4,
-                 host_kv_gb=host_gb(host))
+    hf, e = make(family, num_blocks=num_blocks, num_states=states, prefill_budget=24, speculative=speculative, prefill_gpu=prefill_gpu, local_prefill=4,
+                 host_kv_gb=host_gb(host), disk_kv=str(tmp_path) if disk else None, disk_kv_gb=host_gb(30))
     assert e.runner.host_slots == host
+    e.FAR = 8
     rng, ranks = random.Random(seed), random.Random(seed)
     if prefill_gpu:  # results arrive now or a few steps later, and are not on the first GPU before
         def slow(helper, deliver, blocks):
@@ -200,15 +232,44 @@ def test_random_edits_leave_no_trace_in_kv(seed, num_blocks, host, speculative, 
     if num_blocks == 14:
         assert e.stats["evictions"] + e.stats["preemptions"] > 0
     assert host or not e.stats["host_hit_tokens"]
+    if disk:
+        assert e.stats["disk_saved_blocks"]
     for sid in sids:
         e.close(sid)
     check_pool(e)
     assert e.pool.available == num_blocks - 1
 
 
-@pytest.mark.parametrize("family", ["qwen2", "qwen3-moe", "deepseek-v3"])
-def test_two_ranks_match_transformers(family):
-    hf, e = make(family, tensor_parallel=2)
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("num_blocks,states", [(200, 100), (200, 8), (14, 100), (14, 8)])
+def test_random_edits_with_states(seed, num_blocks, states, monkeypatch, tmp_path):
+    test_random_edits_leave_no_trace_in_kv(seed, num_blocks, 0, False, 0, 0, monkeypatch, tmp_path, "qwen3-next", states)
+
+
+def test_states_are_found_again():
+    """An answer that is cut short costs what follows the last state that was kept, and so does a known start."""
+    hf, e = make("qwen3-next", num_states=30)
+    prompt = [(7 * i) % V for i in range(100)]
+    e.open("a")
+    e.edit("a", Edit(append=prompt, generate=SamplingParams(max_tokens=50)))
+    drain(e)
+    before = e.stats["prefill_tokens"]
+    e.edit("a", Edit(keep=135, append=[1, 2], generate=SamplingParams(max_tokens=4)))
+    assert e.sessions["a"].kv_len == 128
+    said = e.sessions["a"].tokens[:]
+    assert drain(e)["a"] == hf_greedy(hf, said, 4) and e.stats["prefill_tokens"] - before <= 9
+    e.open("b")
+    e.edit("b", Edit(append=prompt[:98] + [3], generate=SamplingParams(max_tokens=4)))
+    assert drain(e)["b"] == hf_greedy(hf, prompt[:98] + [3], 4) and e.sessions["b"].cached == 96
+    check_pool(e)
+    with pytest.raises(ValueError, match="recurrent"):
+        make("qwen3-next", speculative=2)
+
+
+@pytest.mark.parametrize("family,ranks", [("qwen2", 2), ("qwen3-moe", 2), ("deepseek-v3", 2), ("minimax-m2", 2), ("gpt-oss", 2), ("qwen3-next", 2),
+                                          ("qwen2", 4), ("qwen3-next", 4)])  # there are only two heads of keys
+def test_ranks_match_transformers(family, ranks):
+    hf, e = make(family, tensor_parallel=ranks)
     try:
         prompts = {"a": list(range(1, 30)), "b": [7, 8, 9]}
         for sid, p in prompts.items():
@@ -315,6 +376,50 @@ def test_idle_sessions_come_back_from_host_memory(ranks):
         e.shut_down() if ranks > 1 else None
 
 
+def test_listening_goes_on_when_memory_is_full():
+    hf, e = make(num_blocks=41, host_kv_gb=host_gb(200))  # 320 tokens
+    e.WORTH = 32
+    logs = {str(i): [(i * 37 + j * j) % V for j in range(100)] for i in range(5)}
+    for sid, log in logs.items():
+        e.open(sid)
+        e.edit(sid, Edit(append=log))
+        drain(e)
+        assert e.sessions[sid].pending <= 1  # read, though only three fit
+    evictions = e.stats["evictions"]
+    for i in range(8):  # few words are not worth fetching what is away; with the 4 left over from a block, 32 are
+        logs["0"] += (more := [i, 7, 8, 9])
+        e.edit("0", Edit(append=more))
+        drain(e)
+        assert (e.sessions["0"].pending <= 1) == (i >= 6) and (e.stats["evictions"] > evictions) == (i >= 6)
+    for sid, log in logs.items():
+        e.edit(sid, Edit(generate=SamplingParams(max_tokens=4)))
+    assert drain(e) == {sid: hf_greedy(hf, log, 4) for sid, log in logs.items()}
+    check_pool(e)
+
+
+@pytest.mark.parametrize("host", [0, 400])
+def test_too_many_answers_at_once(host, monkeypatch):
+    monkeypatch.setattr("duplex_infer.engine.time", type("Clock", (), dict(vars(time), monotonic=staticmethod(lambda: 5.0)))())
+    hf, e = make(num_blocks=41, host_kv_gb=host_gb(host))
+    prompts = {str(i): [(i * 31 + j * j) % V for j in range(80)] for i in range(8)}  # three fit
+    for sid, p in prompts.items():  # all at the same time
+        e.open(sid)
+        e.edit(sid, Edit(append=p, generate=SamplingParams(max_tokens=70)))
+    out, ended, started_before_any_end = {}, 0, 0
+    while e.has_work:
+        for ev in e.step():
+            assert ev.token is not None
+            started_before_any_end += ev.sid not in out and not ended
+            out.setdefault(ev.sid, []).append(ev.token)
+            ended += bool(ev.finish)
+    assert out == {sid: hf_greedy(hf, p, 70) for sid, p in prompts.items()}
+    if host:  # they take turns, of 32 tokens, and nothing goes to and fro in between
+        assert started_before_any_end == 8 and e.stats["preemptions"] <= 8 * 3 and e.stats["prefill_tokens"] < 8 * 80 + 24 * 8
+    else:
+        assert started_before_any_end < 8 and e.stats["preemptions"] <= 8
+    check_pool(e)
+
+
 def test_large_moe_batch_uses_dynamic_dispatch():
     hf, e = make("deepseek-v3")
     n = e.runner.model.ops.moe_graph_limit + 4
@@ -350,7 +455,7 @@ def test_decoding_continues_during_long_prefill():
 
 
 def test_prefill_grows_with_the_number_waiting():
-    _, e = make(prefill_budget=16, max_prefill=64)
+    _, e = make(prefill_budget=16, max_prefill=64, waves=0)
 
     def admit(sids):
         for sid in sids:
@@ -365,6 +470,27 @@ def test_prefill_grows_with_the_number_waiting():
     assert admit("x") == 16  # one more against eight listening
     drain(e, until=lambda: not any(s.pending > 1 for s in e.sessions.values()))
     assert admit("ijk") == 48
+
+
+def test_many_at_once_are_read_in_few_steps():
+    _, e = make(prefill_budget=16)
+
+    def steps(sids, n):
+        for sid in sids:
+            e.open(sid)
+            e.edit(sid, Edit(append=[len(e.sessions)] * n, generate=SamplingParams(max_tokens=100)))
+        read = []
+        while any(s.pending > 1 for s in e.sessions.values()):
+            before = e.stats["prefill_tokens"]
+            e.step()
+            read.append(e.stats["prefill_tokens"] - before)
+        return read
+
+    assert steps("abcdefghijkl", 24) == [96, 96, 96]
+    assert steps("m", 48) == [16, 16, 16], "one more does not hold up the others for long"
+    e.step()
+    assert steps("nopq", 24) == [32, 32, 32], "not in small steps once fewer than a quarter wait"
+    assert e.wave == 0 or not e.step() or e.wave == 0
 
 
 def test_shared_prefix_is_computed_once():
@@ -444,6 +570,30 @@ def test_idle_loop_batches_all_waiting_commands():
     tx.send([("shutdown",)])
     loop.join(10)
     assert e.stats["prefill_tokens"] == 100 and e.stats["steps"] == 1
+
+
+def test_large_commands_do_not_wait_for_a_step(monkeypatch):
+    """An image does not fit into a pipe; whoever sends it is not held up by what the engine is doing."""
+    _, e = make()
+    commands, tx = mp.Pipe(duplex=False)
+    rx, events = mp.Pipe(duplex=False)
+    busy, go_on, step = threading.Event(), threading.Event(), e.step
+    monkeypatch.setattr(e, "step", lambda: (busy.set(), go_on.wait(20), step())[2])
+    loop = threading.Thread(target=EngineLoop(e, commands, events).run, daemon=True)
+    loop.start()
+    tx.send([("open", "a"), ("edit", "a", Edit(append=[1, 2, 3], generate=SamplingParams(max_tokens=2, ignore_eos=True)))])
+    assert busy.wait(20)
+    sender = threading.Thread(target=tx.send, args=([("ask", 0, "no such thing", {"x": bytes(1 << 22)})],), daemon=True)
+    sender.start()
+    sender.join(10)
+    assert not sender.is_alive() and not go_on.is_set()
+    go_on.set()
+    got = []
+    while "stats" not in got:
+        got.append(rx.recv()[0])
+    tx.close()  # as when the server is gone
+    loop.join(10)
+    assert not loop.is_alive()
 
 
 def test_steps_are_queued_just_in_time(monkeypatch):
