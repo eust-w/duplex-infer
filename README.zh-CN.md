@@ -220,6 +220,8 @@ duplex-infer /models/moshiko --max-sessions 32 --kv-memory-gb 50   # 每人满 4
 PersonaPlex 还可带 `voice`（权重自带的音色，或 `--voices 目录` 里录音的文件名）和 `instructions`（扮演谁）；Moshi 没有为此训练过。
 官方客户端可直接连 `/api/chat`（Opus，需要 `sphn`）。
 
+一张 80 GB 的 A800 可供 32 人同时对话。同一张卡上 SGLang-Omni 0.3.0 只跟得上 1 人，等一帧回答 51 毫秒，本项目 21 毫秒；见 [测试记录](docs/benchmark.md)。
+
 ```python
 from duplex_infer.client import VoiceClient
 

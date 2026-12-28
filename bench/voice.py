@@ -1,10 +1,13 @@
 """Measures models that listen and speak at once. Usage:
   voice.py steps DIR [N...]            how long a frame takes for N sessions, with a new and with a full window
-  voice.py load URL N [SECONDS AHEAD]  N people talking in real time, after AHEAD seconds sent at once
+  voice.py load URL N [SECONDS AHEAD SPREAD]  N people talking in real time, after AHEAD seconds sent as fast as they are
+                                       answered. With SPREAD 0 everybody's frames come at the same moment, not evenly
+                                       spread. A URL that ends in /v1/realtime can be that of SGLang-Omni, too
   voice.py talk URL SECONDS OUT        two sessions talk to each other; writes what they said to OUT-0.npy, OUT-1.npy
   voice.py original DIR SOUND [N...]   the original implementation: how long a frame takes for N sessions in
                                        lockstep, and whether its greedy answer to SOUND is the same as ours"""
 import asyncio
+import base64
 import sys
 import time
 
@@ -61,17 +64,101 @@ def steps(path, *counts):
                 e.close(str(i))
 
 
-async def load(url, n, seconds=40, ahead=0):
+class Realtime:
+    """What VoiceClient does, over /v1/realtime, with nothing that only one server has. ``lag`` is measured."""
+
+    def __init__(self, url, lag=0):
+        self.url, self.lag, self.sent, self.rest, self.ready = url, lag, 0, b"", []
+
+    async def __aenter__(self):
+        import aiohttp
+
+        self.http = aiohttp.ClientSession()
+        try:
+            for attempt in range(60):  # a session that has just ended may still have its place
+                try:
+                    self.ws = await self.http.ws_connect(self.url, max_msg_size=0)
+                    break
+                except aiohttp.WSServerHandshakeError as e:
+                    if e.status != 503 or attempt == 59:
+                        raise
+                    await asyncio.sleep(0.5)
+            await self.until("session.created")
+            await self.ws.send_json({"type": "session.update", "event_id": "start", "session": {"type": "realtime", "output_modalities": ["audio"]}})
+            await self.until("session.updated")
+        except BaseException:
+            await self.http.close()
+            raise
+        return self
+
+    async def __aexit__(self, *_):
+        await self.ws.close()
+        await self.http.close()
+
+    async def event(self):
+        m = await self.ws.receive()
+        if m.type.name != "TEXT":
+            raise ConnectionError(f"closed: {m.type.name} {m.data} {m.extra}")
+        m = m.json()
+        if m["type"] == "error":
+            raise RuntimeError(str(m["error"]))
+        return m
+
+    async def until(self, kind):
+        while (await self.event())["type"] != kind:
+            pass
+
+    async def hear(self, sound):
+        for i in range(0, len(sound), 2 * FRAME):
+            await self.ws.send_json({"type": "input_audio_buffer.append", "event_id": f"a{self.sent}", "sglang": {"seq": self.sent},
+                                     "audio": base64.b64encode(sound[i:i + 2 * FRAME]).decode()})
+            self.sent += 1
+
+    async def recv(self):
+        while not self.ready:
+            m = await self.event()
+            if m["type"] == "response.output_audio.delta":
+                self.rest += base64.b64decode(m["delta"])
+                while len(self.rest) >= 2 * FRAME:
+                    self.ready.append(self.rest[:2 * FRAME])
+                    self.rest = self.rest[2 * FRAME:]
+        return self.ready.pop(0)
+
+    @classmethod
+    async def measure(cls, url, frames=12):
+        """How many frames of sound a server has to hear before the first one that it says: they are sent one by one."""
+        async with cls(url) as c:
+            got, behind = 0, []
+            for _ in range(frames):
+                await c.hear(bytes(2 * FRAME))
+                patience = 1
+                while True:
+                    try:
+                        await asyncio.wait_for(c.recv(), patience)
+                    except asyncio.TimeoutError:
+                        break
+                    got, patience = got + 1, 0.3
+                behind.append(c.sent - got)
+            if len(set(behind[-6:])) != 1:
+                raise RuntimeError(f"the delay is not constant: {behind}")
+            return behind[-1]
+
+
+async def load(url, n, seconds=40, ahead=0, spread=1):
     from duplex_infer.client import VoiceClient
 
+    lag = await Realtime.measure(url) if url.endswith("/v1/realtime") else None
     n, frames, ahead = int(n), int(float(seconds) * 12.5), int(float(ahead) * 12.5)
     waits, gaps, failed = [], [], []
-    everybody = asyncio.Barrier(n)
+    everybody, begin = asyncio.Barrier(n), 0
 
     async def person(i):
+        nonlocal begin
         sound = np.random.default_rng(i).integers(-2000, 2000, (ahead + frames, FRAME)).astype("<i2")
         sent = {}
-        async with VoiceClient(url) as c:
+        async with VoiceClient(url) if lag is None else Realtime(url, lag) as c:
+            room = asyncio.Semaphore(25)  # frames without an answer, while going ahead
+
             async def listen():
                 got = 0
                 while got < ahead + frames - c.lag:
@@ -79,6 +166,7 @@ async def load(url, n, seconds=40, ahead=0):
                     if isinstance(m, bytes):
                         at = got + c.lag
                         got += 1
+                        room.release()
                         if at in sent:
                             waits.append(time.perf_counter() - sent[at])
                         if got == ahead - c.lag:
@@ -89,11 +177,17 @@ async def load(url, n, seconds=40, ahead=0):
             caught_up = asyncio.Event()
             listening = asyncio.create_task(listen())
             if ahead:
-                for t in range(0, ahead, 100):
-                    await c.hear(sound[t:min(t + 100, ahead)].tobytes())
+                for t in range(ahead):
+                    while room.locked() and not listening.done():
+                        await asyncio.sleep(0.002)
+                    if listening.done():
+                        break
+                    await room.acquire()
+                    await c.hear(sound[t].tobytes())
                 await asyncio.wait({listening, asyncio.create_task(caught_up.wait())}, return_when=asyncio.FIRST_COMPLETED)
             await everybody.wait()
-            start = time.perf_counter() + 0.08 * i / n  # nobody's frames are in step with anyone's
+            begin = begin or time.perf_counter() + 0.02
+            start = begin + 0.08 * i / n * float(spread)  # unless told otherwise, nobody's frames are in step with anyone's
             for t in range(frames):
                 due = start + 0.08 * t
                 await asyncio.sleep(max(0, due - time.perf_counter()))
@@ -115,7 +209,7 @@ async def load(url, n, seconds=40, ahead=0):
         print("FAILED", len(failed), failed[0])
     w, g = np.array(waits) * 1000, np.array(gaps) * 1000
     if len(w):
-        show("load", sessions=n, ahead_s=ahead / 12.5, frames=len(w), p50_ms=np.percentile(w, 50), p99_ms=np.percentile(w, 99),
+        show("load", sessions=n, ahead_s=ahead / 12.5, spread=float(spread), frames=len(w), p50_ms=np.percentile(w, 50), p99_ms=np.percentile(w, 99),
              max_ms=w.max(), late_percent=100 * float((w > 80).mean()), client_p99_ms=np.percentile(g, 99), took_s=time.perf_counter() - start)
 
 

@@ -2,6 +2,7 @@
 # Ships the working tree inside the job command (no storage mount) and runs a command there.
 # Usage: run.sh <job-name> <shell command>
 #   IMAGE  container image          ACCEL  e.g. NVIDIA-A800-SXM4-80GB:2, or none          MEM  e.g. 128Gi
+#   CPU    4 are enough for one GPU; take 8 to 16 for several GPUs, checks that compile, or load by many people
 #   VOLUME  storage to mount, e.g. personal:/models:/models
 # vllm/vllm-openai:v0.35.0 has everything the benchmarks need except SGLang: see install_sglang.sh.
 set -eu
@@ -10,7 +11,7 @@ CODE=$(COPYFILE_DISABLE=1 tar cJ --options xz:compression-level=9 --no-xattrs --
 # A single argument may have 128 KB, so squeeze and split; not every image has the xz program.
 UNPACK="import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode='r|xz').extractall('.')"
 submit() { salty run "${IMAGE:-pytorch/pytorch:2.9.1-cuda12.8-cudnn9-devel}" --name "$1" \
-  $([ "${ACCEL:-}" = none ] || echo "-a ${ACCEL:-NVIDIA-GeForce-RTX-5090:1}") ${VOLUME:+-v "$VOLUME"} --cpu 16 --memory "${MEM:-64Gi}" -- \
+  $([ "${ACCEL:-}" = none ] || echo "-a ${ACCEL:-NVIDIA-GeForce-RTX-5090:1}") ${VOLUME:+-v "$VOLUME"} --cpu "${CPU:-4}" --memory "${MEM:-32Gi}" -- \
   bash -c "mkdir -p /tmp/dx && cd /tmp/dx && printf %s \"\$@\" | base64 -d | python3 -c \"$UNPACK\" && export PYTHONPATH=/tmp/dx && $2" \
   run "${PIECES[@]}"; }
 PIECES=()
