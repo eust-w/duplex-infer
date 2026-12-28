@@ -18,6 +18,8 @@ DuplexInfer：面向全双工模型的推理框架，旨在让模型在同一会
 
 设计与限制见 [docs/design.md](docs/design.md)，配合训练见 [docs/training.md](docs/training.md)，实测见 [docs/benchmark.md](docs/benchmark.md)。
 
+端侧版：[edge/](edge) 是用 Rust 写的独立引擎，编译成一个文件就能在手机和开发板上全双工对话，不需要 Python 和显卡，见 [docs/edge.md](docs/edge.md)。
+
 ## 运行
 
 ```bash

@@ -9,6 +9,18 @@ concurrency:
   group: test-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  edge:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    name: edge (${{ matrix.os }})
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --release --locked
+        working-directory: edge
   cpu:
     # tests/test_cuda.py needs a GPU and skips itself here: see the README for running it on Salty.
     runs-on: ubuntu-latest
