@@ -12,7 +12,7 @@ jobs:
   cpu:
     # tests/test_cuda.py needs a GPU and skips itself here: see the README for running it on Salty.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:

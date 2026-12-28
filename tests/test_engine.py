@@ -94,7 +94,8 @@ def checkpoint(family):
 
 def make(family="qwen2", **cfg):
     hf, d = checkpoint(family)
-    kw = dict(max_len=512, num_blocks=200, block_size=8, device="cpu", dtype=torch.float64)
+    # The memory is for the states of recurrent layers: by default each rank would take 4 GB for them.
+    kw = dict(max_len=512, num_blocks=200, block_size=8, device="cpu", dtype=torch.float64, kv_memory_gb=0.25)
     return hf, Engine.load(d, EngineConfig(**{**kw, **cfg}))
 
 
