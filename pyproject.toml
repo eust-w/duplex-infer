@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duplex-infer"
+version = "0.1.0"
+description = "Full-duplex LLM inference engine: input keeps flowing while output is generated"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["torch>=2.6", "numpy", "safetensors", "tokenizers<1", "aiohttp"]
+
+[project.optional-dependencies]
+cuda = ["flashinfer-python", "triton"]
+fast = ["uvloop", "orjson"]
+structured = ["xgrammar"]
+voice = ["sentencepiece", "sphn"]
+images = ["pillow"]
+videos = ["pillow", "av"]
+# The tests also use moshi, which asks for an older huggingface-hub than transformers 5: pip install --no-deps moshi
+dev = ["pytest", "transformers>=5", "xgrammar", "einops", "openai[realtime]", "anthropic", "torchvision", "pillow", "scipy", "av", "soundfile"]
+
+[project.scripts]
+duplex-infer = "duplex_infer.server:main"
+duplex-infer-router = "duplex_infer.router:main"
+
+[tool.setuptools]
+packages = ["duplex_infer"]

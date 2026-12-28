@@ -1,0 +1,35 @@
+name: test
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cpu:
+    # tests/test_cuda.py needs a GPU and skips itself here: see the README for running it on Salty.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: oldest, python: "3.10", torch: "torch==2.6.0"}  # what pyproject.toml promises
+          - {name: newest, python: "3.12", torch: "torch"}
+    name: ${{ matrix.name }} (Python ${{ matrix.python }})
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          pip install -q uv
+          uv pip install --system --torch-backend cpu '${{ matrix.torch }}' -e '.[dev,voice,fast]'
+          uv pip install --system --no-deps moshi
+          uv pip list --system | grep -iE '^(torch|transformers|moshi|numpy|aiohttp) '
+      - name: Test
+        run: python -m pytest -q -rs --durations 10 -o faulthandler_timeout=300  # shows where a test hangs
