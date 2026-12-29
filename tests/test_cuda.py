@@ -371,7 +371,7 @@ def test_int4_product(n, keep, shape):
         assert (got.float() - want).norm() < 0.01 * want.norm()
 
 
-@pytest.mark.parametrize("n,k,E,BM", [(2, 3, 5, 16), (16, 8, 128, 16), (64, 8, 100, 16), (512, 8, 160, 64), (511, 8, 3, 64)])
+@pytest.mark.parametrize("n,k,E,BM", [(2, 3, 5, 16), (16, 8, 128, 16), (64, 8, 100, 16), (512, 8, 160, 64), (512, 8, 16, 32), (511, 8, 3, 64)])
 def test_pairs_are_grouped_by_expert(n, k, E, BM):
     from duplex_infer.moe import _blocks, _sorted_blocks, choose
 
@@ -420,10 +420,11 @@ def test_fused_experts_match_torch(n, k, E, kind, elsewhere, adapted):
         weights = [Fp8.stack([[Fp8.quantize(e.T * 2.0 ** (i % 5))] for i, e in enumerate(w)], "cuda") for w in weights]
     args = x, gain, idx, *weights, lora
     want = Portable.experts(Portable.__new__(Portable), *args).float()
-    got = fused_experts(*args).float()
-    assert torch.equal(got[want.norm(dim=-1) == 0], want[want.norm(dim=-1) == 0])
-    error = ((got - want).norm(dim=-1) / want.norm(dim=-1).clamp(min=1e-9)).max().item()
-    assert error < 0.03
+    for among in (1, 4):  # which only changes how many rows a block has
+        got = fused_experts(*args, among=among).float()
+        assert torch.equal(got[want.norm(dim=-1) == 0], want[want.norm(dim=-1) == 0])
+        error = ((got - want).norm(dim=-1) / want.norm(dim=-1).clamp(min=1e-9)).max().item()
+        assert error < 0.03
 
 
 @pytest.mark.parametrize("family", CONFIGS)

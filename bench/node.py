@@ -19,6 +19,8 @@ name, real = sys.argv[1], os.path.isdir(sys.argv[1])
 model = name if real else "/tmp/model"
 env = {k: v for k, v in os.environ.items() if not k.startswith(("TORCHELASTIC", "PET_"))}
 env["PYTHONPATH"] = ROOT
+env["NCCL_DEBUG"] = "WARN"  # more would push the results out of the log
+env.pop("NCCL_DEBUG_SUBSYS", None)
 if not real:
     subprocess.run([sys.executable, f"{ROOT}/bench/fetch.py", name, model, "random"], check=True, env=env)
 start = time.time()

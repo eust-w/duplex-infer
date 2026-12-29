@@ -6,6 +6,7 @@ import torch
 from test_engine import V, drain, hf_greedy, make
 
 from duplex_infer import Edit, SamplingParams
+from duplex_infer.model import Model
 from duplex_infer.experts import CLASSES, imbalance, place, spread, table
 
 
@@ -53,5 +54,25 @@ def test_moving_experts_changes_nothing(family, ranks, spare):
                 if expert is not None:
                     want = hf.model.layers[i].mlp.experts.down_proj[expert].T
                     assert torch.equal(model.layers[i]["experts_down"][slot], want)
+    finally:
+        e.runner.close()
+
+
+@pytest.mark.parametrize("family,by_expert", [("deepseek-v3", True), ("deepseek-v3", False), ("qwen3-moe", True)])
+def test_large_steps_share_the_choice_of_experts(family, by_expert):
+    """One step reads more than Model.SHARED tokens, and not a multiple of the ranks."""
+    prompts = [[(i * 7 + j * j) % V for j in range(403 - (i == 0))] for i in range(4)]
+    assert sum(map(len, prompts)) > Model.SHARED
+    hf, e = make(family, tensor_parallel=2, expert_parallel=by_expert, prefill_budget=4096, num_blocks=300)
+    try:
+        run, sizes = e.runner.run, []
+        e.runner.run = lambda inputs, *args: sizes.append(len(inputs[0])) or run(inputs, *args)
+        for i, p in enumerate(prompts):
+            e.open(str(i))
+            e.edit(str(i), Edit(append=p, generate=SamplingParams(max_tokens=6)))
+        out = drain(e)
+        assert max(sizes) == sum(map(len, prompts))
+        for i, p in enumerate(prompts):
+            assert out[str(i)] == hf_greedy(hf, p, 6)
     finally:
         e.runner.close()
