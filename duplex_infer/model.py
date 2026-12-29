@@ -460,6 +460,7 @@ class Model:
         self.ops = make_ops(self.heads, ks[0], (ks[1], vs[1]), cfg.mla, attn_scale, block_size,
                             -(-max_len // block_size), ang.cos() * scale, ang.sin() * scale, dtype, self.device)
         self.ops.interleaved = cfg.interleaved
+        self.ops.among = self.world if self.expert_parallel else 1
         if cfg.model_type == "gemma3":
             self.ops.gelu = True
         if cfg.model_type == "gpt_oss":
@@ -850,8 +851,22 @@ class Model:
         value = per_head(out, w["vb"].mT)
         return value + per_head(out @ down * mask[:, None], up_v.mT) if adapted else value
 
+    SHARED = 1536  # tokens from which on it pays to share the choice of experts
+
     def _route(self, x, w):
-        """Expert weights and indices, [N,k] each."""
+        """Expert weights and indices, [N,k] each. Every rank needs all, but in large steps each works out a part."""
+        n, each = len(x), -(-len(x) // self.world)
+        if self.world == 1 or n < self.SHARED:
+            return self._choose(x, w)
+        mine = x[self.rank * each:(self.rank + 1) * each]
+        gain, idx = self._choose(F.pad(mine, (0, 0, 0, each - len(mine))), w)
+        both = torch.cat((gain, idx.to(gain.dtype)), 1)  # float32 is exact for such small numbers
+        parts = [torch.empty_like(both) for _ in range(self.world)]
+        dist.all_gather(parts, both, self.group)
+        gain, idx = torch.cat(parts)[:n].chunk(2, 1)
+        return gain, idx.long()
+
+    def _choose(self, x, w):
         c = self.cfg.raw
         logits = F.linear(x.float(), w["router"], w.get("choice_bias"))
         v3 = "router_bias" in w

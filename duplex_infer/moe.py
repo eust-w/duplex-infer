@@ -228,10 +228,18 @@ def _padded(a, b, mask):
     return F.pad(a, (0, extra)), F.pad(b, (0, 0, 0, extra)), F.pad(mask, (0, extra)).float()
 
 
-def fused_experts(x, gain, idx, gate_up, down, lora=None, bias=None, clamped=None):
-    """See TorchOps.experts. Weights are bfloat16 tensors or Fp8."""
+def rows_per_block(each: float, fp8: bool) -> int:
+    """The fastest for that many pairs per expert, as measured on an A800. Reading FP8 weights is so much work that blocks of
+    64 rows never win."""
+    if fp8:
+        return 16 if each <= 8 else 32
+    return 16 if each <= 32 else 64
+
+
+def fused_experts(x, gain, idx, gate_up, down, lora=None, bias=None, clamped=None, among: int = 1):
+    """See TorchOps.experts. Weights are bfloat16 tensors or Fp8. among: GPUs that share the pairs, each having other experts."""
     (n, K), (E, I, H) = idx.shape, down.shape
-    BM = 16 if n * K <= 32 * E else 64
+    BM = rows_per_block(n * K / among / E, isinstance(down, Fp8))
     if n == 1:  # its experts are all different, so there is nothing to group
         pairs, experts = _one_per_block(K, BM, x.device), idx[0].int()
     else:
