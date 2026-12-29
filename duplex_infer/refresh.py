@@ -42,6 +42,10 @@ class Asked:
             self.names[name] = tuple(t.shape), t.dtype
         return t
 
+    def soon(self, names: dict, **share) -> None:
+        if hasattr(self.weights, "soon"):  # those from a trainer are in memory already
+            self.weights.soon(names, **share)
+
 
 def differs(known, shape, dtype) -> bool:
     """Whether a tensor cannot take the place of the one it was built with."""

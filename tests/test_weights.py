@@ -1,6 +1,7 @@
 """LoRA adapters and weights in few bits, against transformers models with the change merged in."""
 import copy
 import json
+import os
 import re
 
 import pytest
@@ -284,6 +285,26 @@ def test_fp8_checkpoint(fp8_model, ranks, by_expert):
     finally:
         if ranks > 1:
             e.runner.close()
+
+
+@pytest.mark.parametrize("side,rank,world,want", [
+    (None, 1, 2, slice(None)), (0, 0, 1, slice(None)), (0, 1, 2, slice(4, 7)), (0, 3, 4, slice(6, 7)), (1, 1, 2, slice(None))])
+def test_reads_ahead_what_a_rank_needs(tmp_path, monkeypatch, side, rank, world, want):
+    from duplex_infer import model
+
+    names = [f"model.layers.0.mlp.experts.{e}.up_proj.weight" for e in range(3)]
+    tensors = {name: torch.randn(7, 6) for name in names}
+    scales = {name + "_scale_inv": torch.randn(2, 2) for name in names[:2]}
+    save_file(tensors | scales | {"other": torch.randn(9)}, tmp_path / "model.safetensors")
+    pread, seen = os.pread, []
+    monkeypatch.setattr(model, "PIECE", 20)
+    monkeypatch.setattr(model.os, "pread", lambda fd, n, at: seen.append((at, pread(fd, n, at))) or seen[-1][1])
+    model.Checkpoint(str(tmp_path)).soon({name: side for name in [*names, "missing"]}, rank, world)
+    start = {name: x[0] for name, x in model.places(str(tmp_path / "model.safetensors")).items()}
+    expected = {start[name] + want.indices(7)[0] * 24 + i: b for name, t in tensors.items() for i, b in enumerate(t[want].numpy().tobytes())}
+    expected |= {start[name] + i: b for name, t in scales.items() for i, b in enumerate(t.numpy().tobytes())}
+    assert {at + i: b for at, piece in seen for i, b in enumerate(piece)} == expected
+    assert sum(len(piece) for _, piece in seen) == len(expected)  # nothing twice
 
 
 def test_fp8_rounding():

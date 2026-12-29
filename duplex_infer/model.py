@@ -14,6 +14,8 @@ import json
 import math
 import os
 import re
+import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -360,6 +362,7 @@ class Model:
             return t if split is None or world == 1 else t.chunk(world, split)[rank]
 
         get.part = rank, world
+        get.soon = functools.partial(weights.soon, rank=rank, world=world) if isinstance(weights, Asked) else None
 
         def put(*parts, dtype=self.dtype):
             dtype = dtype or parts[0].dtype
@@ -585,6 +588,7 @@ class Model:
                 n = placement[self.rank]
                 w["experts_at"] = placing.table(placement, self.rank, c.raw["n_routed_experts"]).to(self.device)
                 w["experts_load"] = torch.zeros(c.raw["n_routed_experts"], device=self.device)
+        get.soon({f"{m}experts.{e}.{x}_proj.weight": side for e in n for x, side in (("gate", sides[0]), ("up", sides[0]), ("down", sides[1]))})
         gate_up = ([get(f"{m}experts.{e}.{x}_proj.weight", sides[0]) for x in ("gate", "up")] for e in n)
         down = ([get(f"{m}experts.{e}.down_proj.weight", sides[1])] for e in n)
         for name, experts in (("experts_gate_up", gate_up), ("experts_down", down)):
@@ -1283,6 +1287,17 @@ def experts_in(name: str, shape) -> list | None:
     return [(f"{root}.{e}.{part}_proj.weight", e, rows) for e in range(shape[0]) for part, rows in (("gate", slice(half)), ("up", slice(half, None)))]
 
 
+PIECE, READERS = 4 << 20, 4  # bytes in a read ahead, and how many a process has under way
+
+
+def places(path: str) -> dict:
+    """Of the tensors in a .safetensors file: the first byte, the one after the last, and the number of rows."""
+    with open(path, "rb") as f:
+        size, = struct.unpack("<Q", f.read(8))
+        about = json.loads(f.read(size))
+    return {name: (*(8 + size + at for at in x["data_offsets"]), (x["shape"] or [1])[0]) for name, x in about.items() if name != "__metadata__"}
+
+
 class Checkpoint:
     """Reads tensors when asked for them, so that host memory never holds the whole model."""
 
@@ -1293,8 +1308,10 @@ class Checkpoint:
         if not files:
             raise FileNotFoundError(f"no .safetensors files in {path}")
         self.files = {}  # tensor name -> open file, and its name there
+        self.paths, self.places = {}, {}  # id of an open file -> its path; path -> where each tensor is in it
         for file in files:
             f = safe_open(file, framework="pt")
+            self.paths[id(f)] = file
             self.files.update({canonical(name): (f, name) for name in f.keys()})
         self.parts = {}  # name -> open file, the tensor's name there, the expert, its rows, and whether these are columns
         for name in [n for n in self.files if n.endswith(".mlp.experts.gate_up_proj") and n + "_bias" not in self.files]:  # gpt-oss reads them whole
@@ -1314,6 +1331,38 @@ class Checkpoint:
             return part[e, :, rows].T.contiguous() if turned else part[e, rows]
         f, name = self.files.get(name, (None, name))
         return None if f is None else f.get_tensor(name)
+
+    def soon(self, names: dict, rank: int = 0, world: int = 1) -> None:
+        """Brings tensors that get will be asked for into the system's cache, with several reads at once. get itself reads
+        page by page, which takes minutes for thousands of small parts on storage behind a network.
+        names: tensor -> the dimension it will be split in, or None. Of rows only this rank's are read."""
+        spans = []
+        for name, side in (names | {name + "_scale_inv": None for name in names}).items():
+            f, there, *part = self.parts.get(name) or self.files.get(name) or (None, name)
+            if f is None:
+                continue  # stored in some other form; get reads that without help
+            path = self.paths[id(f)]
+            if path not in self.places:
+                self.places[path] = places(path)
+            start, end, rows = self.places[path][there]
+            if part:  # a matrix of every expert
+                size = (end - start) // rows
+                start += part[0] * size
+                end = start + size
+            elif side == 0:
+                size = (end - start) // rows * -(-rows // world)
+                start, end = min(end, start + rank * size), min(end, start + (rank + 1) * size)
+            spans += [(path, at, min(PIECE, end - at)) for at in range(start, end, PIECE)]
+        spans = list(dict.fromkeys(spans))
+        first = len(spans) * rank // world  # where ranks need the same, each begins with something else
+        files = {path: open(path, "rb", buffering=0) for path in {s[0] for s in spans}}
+        try:
+            with ThreadPoolExecutor(READERS) as pool:
+                for _ in pool.map(lambda s: len(os.pread(files[s[0]].fileno(), s[2], s[1])), spans[first:] + spans[:first]):
+                    pass
+        finally:
+            for file in files.values():
+                file.close()
 
     def about(self, name: str):
         """(shape, dtype) without reading it."""

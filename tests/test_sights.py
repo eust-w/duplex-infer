@@ -1,6 +1,7 @@
 """Images for models other than Qwen-VL, and videos: against transformers, with its own preprocessing."""
 import io
 import json
+import os
 import random
 import tempfile
 
@@ -170,7 +171,7 @@ def reference(family, hf, tk, log, n):
     return out
 
 
-def test_merged_experts():
+def test_merged_experts(monkeypatch):
     """Checkpoints hold the experts' matrices together, one way around or the other."""
     from safetensors.torch import save_file
 
@@ -181,6 +182,11 @@ def test_merged_experts():
         root = "model.language_model.layers.0.mlp.experts."
         save_file({root + n: (t.mT if turned else t).contiguous() for n, t in (("gate_up_proj", gate_up), ("down_proj", down))}, f"{d}/{turned}.safetensors")
         c = Checkpoint(f"{d}/{turned}.safetensors")
+        seen, pread = {}, os.pread
+        with monkeypatch.context() as m:
+            m.setattr(os, "pread", lambda fd, n, at: seen.setdefault(at, pread(fd, n, at)))
+            c.soon({f"model.layers.0.mlp.experts.1.{part}_proj.weight": 0 for part in ("gate", "up", "down")}, 1, 2)
+        assert set(seen.values()) == {(t[1].mT if turned else t[1]).contiguous().numpy().tobytes() for t in (gate_up, down)}  # expert 1, once
         for e in range(3):
             for part, want in (("gate", gate_up[e, :5]), ("up", gate_up[e, 5:]), ("down", down[e])):
                 name = f"model.layers.0.mlp.experts.{e}.{part}_proj.weight"
