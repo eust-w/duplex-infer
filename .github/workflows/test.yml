@@ -21,6 +21,13 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo test --release --locked
         working-directory: edge
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked && cargo clippy --locked --all-targets -- -D warnings && cargo fmt --check
+        working-directory: server
   cpu:
     # tests/test_cuda.py needs a GPU and skips itself here: see the README for running it on Salty.
     runs-on: ubuntu-latest
