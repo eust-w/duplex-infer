@@ -88,6 +88,7 @@ def test_text_conversation(chat):
 
 def test_cancel_and_text_that_arrives_meanwhile(chat):
     async def go(s, server):
+        server.fmt.stops = ()  # or the answer may be over before it is cancelled
         async with Client(s) as c:
             await c.c.session.update(session={"type": "realtime", "max_output_tokens": 800})
             await c.say("hello")
@@ -105,6 +106,7 @@ def test_cancel_and_text_that_arrives_meanwhile(chat):
 
 def test_requests_that_cannot_be_met(chat):
     async def go(s, server):
+        server.fmt.stops = ()  # or the answer may be over before a second one is asked for
         async with Client(s) as c:
             await c.until("session.created")
 
