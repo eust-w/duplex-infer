@@ -280,3 +280,15 @@ def test_instructions_that_the_template_brings(tmp_path):
         assert tk.decode(fmt.render(ask, False), skip_special_tokens=False).startswith(want + "<|im_start|>user\na<|im_end|>")
         assert tk.decode(fmt.begin("")[0], skip_special_tokens=False) == want
         assert "Be kind" not in tk.decode(fmt.render([{"role": "system", "content": ""}, *ask], False), skip_special_tokens=False)
+
+
+def test_a_full_context_is_reported_once(model_dir):
+    r = Rig(model_dir, max_tokens=2000)
+    r.send("input.append", text="hello")
+    r.send("input.commit")
+    r.step(1100)
+    assert ("response.done", "length") in r.kinds() and len(r.log) == 1024
+    r.send("input.append", text="how")
+    assert [m for m in r.out if m["type"] == "error"] == [{"type": "error", "message": "error: context is full"}]
+    with pytest.raises(ValueError, match="unusable"):
+        r.send("input.commit")

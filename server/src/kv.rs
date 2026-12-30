@@ -44,6 +44,11 @@ impl BlockPool {
         }
     }
 
+    /// How many blocks there are to use.
+    pub fn total(&self) -> usize {
+        self.refs.len() - 1
+    }
+
     pub fn available(&self) -> usize {
         self.free.len() + self.idle.len()
     }

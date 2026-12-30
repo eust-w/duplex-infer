@@ -590,6 +590,8 @@ class Conversation:
             out.append({"type": "response.created", "response_id": self.resp.id})
         r = self.resp
         if ev.token is None:
+            if self.failed:
+                return [], out  # said already; stopping, below, fails as well if the log is full
             out.append({"type": "error", "message": ev.finish})
             if r and r.running:
                 out.append(self._done(r, "error"))

@@ -7,13 +7,22 @@ license = "MIT"
 description = "Full-duplex LLM inference server"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json"] }
 blake2 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+getrandom = "0.3"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 libloading = "0.8"
 memmap2 = "0.9"
+minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }
 safetensors = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
+tokenizers = { version = "1", default-features = false, features = ["bpe", "convert", "normalizers", "regex", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros", "time"] }
 
 [lints.clippy]
 all = "warn"

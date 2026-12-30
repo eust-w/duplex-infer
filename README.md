@@ -97,6 +97,7 @@ asyncio.run(main())
 - **Video streams:** V-JEPA 2.
 - **At scale:** several GPUs and machines, prefill on GPUs of its own, KV in host memory, on disk or shared between machines, a router for several servers, LoRA, speculative decoding, AWQ, GPTQ and FP8.
 - **On phones and boards:** [edge/](https://github.com/eust-w/duplex-infer/tree/main/edge) is a separate engine in Rust, one file with no Python, that speaks the `/v1/duplex` protocol.
+- **Without Python:** [server/](https://github.com/eust-w/duplex-infer/tree/main/server) is this server being rewritten in Rust, and will replace it. So far it runs Qwen2, Qwen2.5, Qwen3 and Llama on one NVIDIA GPU, with `/v1/duplex` and the OpenAI completions: `cargo build --release`, then `target/release/duplex-infer MODEL_DIR`.
 
 NVIDIA GPUs get the fast kernels. Macs and CPUs run the same features, but far slower. AMD GPUs are untested.
 

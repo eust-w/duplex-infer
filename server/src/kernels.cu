@@ -310,14 +310,17 @@ extern "C" __global__ void pick(const u32 *h, const int *which, u32 *out, u64 *b
     for (int j = threadIdx.x; j < PAIRS; j += 128) out[(i64)blockIdx.x * PAIRS + j] = h[(i64)which[blockIdx.x] * PAIRS + j];
 }
 
+// The place of a number among all bfloat16 numbers, in ascending order, and back.
+DEV u32 place_of(u32 x) { return x == 0x8000 ? x : x & 0x8000 ? ~x & 0xffff : x | 0x8000; }
+DEV float number_at(u32 place) { return wide(place & 0x8000 ? place & 0x7fff : ~place & 0xffff); }
+
 // The first of the largest numbers of each row. Rows are ``pitch``, an even number, apart. Several blocks share a row, and leave in ``best``
 // the number, as an integer that sorts the same, and below it the inverse of where it is.
 extern "C" __global__ void choose(const u32 *logits, u64 *best, int size, int pitch) {
     const u32 *row = logits + (i64)blockIdx.y * (pitch / 2);
     u64 top = 0;
     auto see = [&](int at, u32 x) {
-        x = x == 0x8000 ? 0x8000 : x & 0x8000 ? ~x & 0xffff : x | 0x8000;
-        if (at < size) top = max(top, (u64)x << 32 | ~(u32)at);
+        if (at < size) top = max(top, (u64)place_of(x) << 32 | ~(u32)at);
     };
     int from = blockIdx.x * SPAN, to = min(from + SPAN, pitch);
     for (int j = from + threadIdx.x * 2; j < to; j += 256) {
@@ -327,6 +330,248 @@ extern "C" __global__ void choose(const u32 *logits, u64 *best, int size, int pi
     }
     for (int o = 16; o; o >>= 1) top = max(top, __shfl_xor_sync(ALL, top, o));
     if (threadIdx.x % 32 == 0) atomicMax(best + blockIdx.y, top);
+}
+
+struct Change {
+    int row;
+    u32 token;
+    float divide, less;
+};
+
+// Makes tokens that were there before less likely. No token comes twice in a row. ``best`` is made ready for choose again.
+extern "C" __global__ void adjust(u16 *logits, const Change *changes, u64 *best, int n, int size, int pitch) {
+    int i = blockIdx.x * 128 + threadIdx.x;
+    if (i >= n || changes[i].token >= (u32)size) return;
+    Change c = changes[i];
+    u16 *at = logits + (i64)c.row * pitch + c.token;
+    float x = wide(*at);
+    *at = pack((x > 0 ? x / c.divide : x * c.divide) - c.less, 0);
+    best[c.row] = 0;
+}
+
+struct Chance {  // as in sampling.rs
+    int row;
+    u32 top_k;
+    float temperature, top_p, min_p, unused;
+    double lot;
+};
+
+// Room to choose for one row. The first two are 0 between uses.
+struct Work {
+    u32 counts[1 << 16];  // how often each number is there
+    u32 marks[1 << 11];   // a bit for each that is
+    u16 order[1 << 16];   // those that are, from the largest one on
+    u32 chosen, rank;     // the number that was chosen, and which of the tokens that have it
+    u32 found[126];       // how many of these each block saw
+};
+
+// Reads a row with the blocks (blockIdx.x of it): calls see(place in the row, number) for every number that this thread has to look at.
+template <class F> DEV void look(const u32 *logits, int row, int size, int pitch, F see) {
+    const u32 *x = logits + (i64)row * (pitch / 2);
+    int from = blockIdx.x * SPAN, to = min(from + SPAN, pitch);
+    for (int j = from + threadIdx.x * 2; j < to; j += 256) {
+        u32 two = x[j / 2];
+        if (j < size) see(j, two & 0xffff);
+        if (j + 1 < size) see(j + 1, two >> 16);
+    }
+}
+
+extern "C" __global__ void tally(const u32 *logits, const Chance *chances, Work *works, int size, int pitch) {
+    Work &w = works[blockIdx.y];
+    look(logits, chances[blockIdx.y].row, size, pitch, [&](int, u32 x) {
+        u32 at = place_of(x);
+        if (!atomicAdd(w.counts + at, 1u)) atomicOr(w.marks + at / 32, 1u << at % 32);
+    });
+}
+
+#define EVERY for (int u = 0; u < 128; u++)
+
+// Lists the numbers that are there, and returns how many they are. For a block of 128 threads.
+DEV int gather(Work &w) {
+    __shared__ int many[128];
+    const int t = threadIdx.x, first = 2047 - 16 * t;
+    u32 bits[16];
+    int n = 0, at = 0, all = 0;
+    UNROLL for (int i = 0; i < 16; i++) n += __popc(bits[i] = w.marks[first - i]);
+    many[t] = n;
+    __syncthreads();
+    EVERY {
+        all += many[u];
+        if (u < t) at += many[u];
+    }
+    for (int i = 0; n && i < 16; i++) {
+        if (bits[i]) w.marks[first - i] = 0;
+        for (u32 b = bits[i]; b;) {
+            const int high = 31 - __clz(b);
+            b ^= 1u << high;
+            w.order[at++] = (first - i) * 32 + high;
+        }
+    }
+    __syncthreads();
+    return all;
+}
+
+// Chooses by chance: a number, and which of the tokens that have it. The same as draw in sampling.rs. A block for each row, whose threads
+// share the numbers that are there, from the largest one on.
+extern "C" __global__ void draw(const Chance *chances, Work *works) {
+    __shared__ double mass[128];
+    __shared__ u32 many[128];
+    const Chance c = chances[blockIdx.x];
+    Work &w = works[blockIdx.x];
+    const int t = threadIdx.x, all = gather(w), from = t * all / 128, to = (t + 1) * all / 128;
+    const float highest = number_at(w.order[0]), least = c.min_p > 0 ? highest + c.temperature * logf(c.min_p) : -INFINITY;
+    auto weight = [&](float x) { return (double)expf(min((x - highest) / c.temperature, 0.f)); };
+
+    double sum = 0;
+    u32 n = 0;
+    for (int j = from; j < to; j++) {
+        const u32 l = w.order[j], here = w.counts[l];
+        if (number_at(l) > -INFINITY) sum += here * weight(number_at(l)), n += here;
+    }
+    mass[t] = sum;
+    many[t] = n;
+    __syncthreads();
+    double whole = 0, above = 0;
+    u32 taken = 0;
+    EVERY {
+        whole += mass[u];
+        if (u < t) above += mass[u], taken += many[u];
+    }
+    __syncthreads();
+
+    // Which of them stay: those from the largest one to ``last``, of which only ``some`` do.
+    double kept = 0;
+    int last = -1;
+    u32 some = 0;
+    for (int j = from; j < to; j++) {
+        const u32 l = w.order[j], here = w.counts[l], left = !c.top_k ? ~0u : taken < c.top_k ? c.top_k - taken : 0;
+        const float x = number_at(l);
+        if (!left || !(x > -INFINITY) || x < least || (above >= c.top_p * whole && j)) break;
+        last = j;
+        some = min(here, left);
+        kept += some * weight(x);
+        above += here * weight(x);
+        taken += some;
+    }
+    mass[t] = kept;
+    __syncthreads();
+    double rest = 0, below = 0;
+    EVERY {
+        rest += mass[u];
+        if (u > t) below += mass[u];
+    }
+
+    // From the least likely one on.
+    const double target = c.lot * rest;
+    many[t] = last >= 0 && below + kept > target;
+    __syncthreads();
+    int who = -1;
+    EVERY if (many[u]) who = u;
+    if (who < 0 ? !from && to : t == who) {
+        int j = who < 0 ? 0 : last;
+        n = who < 0 ? 1 : some;
+        double sum = below + n * weight(number_at(w.order[j]));
+        while (who >= 0 && sum <= target && j > from) {
+            n = w.counts[w.order[--j]];
+            sum += n * weight(number_at(w.order[j]));
+        }
+        // The low bits of the same number, still random, choose among equally likely tokens.
+        const double low = c.lot * (1 << 24);
+        w.chosen = w.order[j];
+        w.rank = min((u32)((low - floor(low)) * n), n - 1);
+    }
+    for (int j = from; j < to; j++) w.counts[w.order[j]] = 0;
+}
+
+// How many tokens have the chosen number, in each of the blocks that share a row.
+extern "C" __global__ void near(const u32 *logits, const Chance *chances, Work *works, int size, int pitch) {
+    Work &w = works[blockIdx.y];
+    const u32 chosen = w.chosen;
+    int n = 0;
+    look(logits, chances[blockIdx.y].row, size, pitch, [&](int, u32 x) { n += place_of(x) == chosen; });
+    n = (int)total((float)n);
+    if (!threadIdx.x) w.found[blockIdx.x] = n;
+}
+
+// Finds the chosen one of them, and puts it into ``best`` instead of the likeliest token.
+extern "C" __global__ void find(const u32 *logits, const Chance *chances, const Work *works, u64 *best, int size, int pitch) {
+    __shared__ int many[4];
+    const Work &w = works[blockIdx.y];
+    int left = w.rank;
+    for (int x = 0; x < (int)blockIdx.x; x++) left -= w.found[x];
+    if (left < 0 || left >= (int)w.found[blockIdx.x]) return;
+    // Each warp looks at a quarter.
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, pairs = pitch / 2, start = blockIdx.x * (SPAN / 2) + warp * (SPAN / 8);
+    const u32 *row = logits + (i64)chances[blockIdx.y].row * pairs, chosen = w.chosen;
+    auto has = [&](int j, int half) { return 2 * j + half < size && place_of(half ? row[j] >> 16 : row[j] & 0xffff) == chosen; };
+    int n = 0;
+    for (int j = start + lane; j < min(start + SPAN / 8, pairs); j += 32) n += has(j, 0) + has(j, 1);
+    for (int o = 16; o; o >>= 1) n += __shfl_xor_sync(ALL, n, o);
+    if (!lane) many[warp] = n;
+    __syncthreads();
+    for (int u = 0; u < warp; u++) left -= many[u];
+    if (left < 0 || left >= n) return;  // for all of a warp, or none
+    for (int j = start + lane;; j += 32) {
+        const u32 a = __ballot_sync(ALL, has(j, 0)), b = __ballot_sync(ALL, has(j, 1));
+        const int here = __popc(a) + __popc(b);
+        if (left >= here) {
+            left -= here;
+            continue;
+        }
+        const u32 before = (1u << lane) - 1;
+        const int mine = left - __popc(a & before) - __popc(b & before);  // how many of them from this lane on come first
+        const bool x = a >> lane & 1, y = b >> lane & 1, second = y && mine == (int)x;
+        if ((x && !mine) || second) best[chances[blockIdx.y].row] = (u64)chosen << 32 | ~(u32)(2 * j + second);
+        return;
+    }
+}
+
+// For those who want to know how likely tokens are. ``told`` has ``wide`` places for each row: the logarithm of the sum of all exponentials,
+// the score of the chosen token, and from each block of ``leading`` its ``n`` largest numbers with their places, as in choose.
+extern "C" __global__ void leading(const u32 *logits, const Chance *rows, u32 *kept, u64 *told, int wide, int n, int size, int pitch) {
+    __shared__ u64 part[4];
+    const int row = rows[blockIdx.y].row;
+    for (int j = blockIdx.x * (SPAN / 2) + threadIdx.x; j < min((int)(blockIdx.x + 1) * (SPAN / 2), pitch / 2); j += 128)
+        kept[(i64)blockIdx.y * (pitch / 2) + j] = logits[(i64)row * (pitch / 2) + j];  // before they change
+    told += (i64)blockIdx.y * wide + 2 + blockIdx.x * n;
+    u64 before = ~0ull;
+    for (int i = 0; i < n; i++) {
+        u64 most = 0;
+        look(logits, row, size, pitch, [&](int at, u32 x) {
+            const u64 key = (u64)place_of(x) << 32 | ~(u32)at;
+            if (key < before) most = max(most, key);
+        });
+        for (int o = 16; o; o >>= 1) most = max(most, __shfl_xor_sync(ALL, most, o));
+        if (threadIdx.x % 32 == 0) part[threadIdx.x / 32] = most;
+        __syncthreads();
+        before = max(max(part[0], part[1]), max(part[2], part[3]));
+        __syncthreads();
+        if (!threadIdx.x) told[i] = before;
+    }
+}
+
+extern "C" __global__ void weigh(Work *works, double *told, int wide) {
+    __shared__ double mass[128];
+    Work &w = works[blockIdx.x];
+    const int t = threadIdx.x, all = gather(w);
+    const double highest = number_at(w.order[0]);
+    double sum = 0;
+    for (int j = t; j < all; j += 128) {
+        const u32 l = w.order[j];
+        sum += w.counts[l] * exp((double)number_at(l) - highest);
+        w.counts[l] = 0;
+    }
+    mass[t] = sum;
+    __syncthreads();
+    if (t) return;
+    sum = 0;
+    EVERY sum += mass[u];
+    told[(i64)blockIdx.x * wide] = highest + log(sum);
+}
+
+extern "C" __global__ void recall(const u16 *kept, const Chance *rows, const u64 *best, double *told, int wide, int pitch) {
+    const i64 i = blockIdx.x;
+    if (!threadIdx.x) told[i * wide + 1] = ::wide(kept[i * pitch + ~(u32)best[rows[i].row]]);
 }
 
 DEV float number(const void *x, i64 i, int kind) {  // as released: 0 bfloat16, 1 float16, 2 float32, 3 float64
