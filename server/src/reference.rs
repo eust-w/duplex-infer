@@ -1,11 +1,9 @@
 //! A plain backend in double precision, which other backends are checked against. Not fast.
-use std::path::{Path, PathBuf};
-
-use memmap2::Mmap;
-use safetensors::{Dtype, SafeTensors};
+use std::path::Path;
 
 use crate::backend::{Backend, Row, Token};
 use crate::config::{Error, Family, ModelConfig};
+use crate::weights::{self, Kind, Weights};
 
 /// Rows of numbers.
 struct Matrix {
@@ -19,7 +17,16 @@ impl Matrix {
     }
 
     fn times(&self, x: &[f64]) -> Vec<f64> {
-        self.data.chunks_exact(self.cols).map(|row| dot(row, x)).collect()
+        let some = |rows: &[f64]| -> Vec<f64> { rows.chunks_exact(self.cols).map(|row| dot(row, x)).collect() };
+        if self.data.len() < 1 << 20 {
+            return some(&self.data);
+        }
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let share = (self.data.len() / self.cols).div_ceil(cores) * self.cols;
+        std::thread::scope(|scope| {
+            let parts: Vec<_> = self.data.chunks(share).map(|rows| scope.spawn(move || some(rows))).collect();
+            parts.into_iter().flat_map(|p| p.join().expect("multiplying does not panic")).collect()
+        })
     }
 }
 
@@ -60,6 +67,8 @@ pub struct Reference {
     norm: Vec<f64>,
     /// None if the embeddings serve as such.
     head: Option<Matrix>,
+    /// How likely each token was after each row of the last step that wanted an answer.
+    pub scores: Vec<Vec<f64>>,
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -85,66 +94,35 @@ fn half(bits: u16) -> f64 {
     }
 }
 
-/// The tensors of a model, from all its files.
-struct Weights<'a>(Vec<SafeTensors<'a>>);
-
-impl Weights<'_> {
-    fn find(&self, name: &str, expected: usize) -> Result<Option<Vec<f64>>, Error> {
-        let Some(t) = self.0.iter().find_map(|f| f.tensor(name).ok()) else { return Ok(None) };
-        let bytes = t.data();
-        let data: Vec<f64> = match t.dtype() {
-            Dtype::F64 => bytes.as_chunks().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
-            Dtype::F32 => bytes.as_chunks().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).collect(),
-            Dtype::BF16 => {
-                bytes.as_chunks().0.iter().map(|b| f64::from(f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))).collect()
-            }
-            Dtype::F16 => bytes.as_chunks().0.iter().map(|b| half(u16::from_le_bytes(*b))).collect(),
-            other => return Err(Error::Unsupported(format!("{name} of type {other:?}"))),
-        };
-        if data.len() != expected {
-            return Err(Error::Shape { name: name.into(), found: data.len(), expected });
+fn numbers(w: &Weights, name: &str, expected: usize) -> Result<Option<Vec<f64>>, Error> {
+    let Some((kind, bytes)) = w.find(name, expected)? else { return Ok(None) };
+    Ok(Some(match kind {
+        Kind::F64 => bytes.as_chunks().0.iter().map(|b| f64::from_le_bytes(*b)).collect(),
+        Kind::F32 => bytes.as_chunks().0.iter().map(|b| f64::from(f32::from_le_bytes(*b))).collect(),
+        Kind::BF16 => {
+            bytes.as_chunks().0.iter().map(|b| f64::from(f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))).collect()
         }
-        Ok(Some(data))
-    }
-
-    fn get(&self, name: &str, expected: usize) -> Result<Vec<f64>, Error> {
-        self.find(name, expected)?.ok_or_else(|| Error::Missing(name.into()))
-    }
-
-    fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<Matrix, Error> {
-        Ok(Matrix { data: self.get(&format!("{name}.weight"), rows * cols)?, cols })
-    }
-}
-
-fn files(dir: &Path) -> Result<Vec<Mmap>, Error> {
-    let failed = |e| Error::Io(dir.display().to_string(), e);
-    let entries = std::fs::read_dir(dir).map_err(failed)?;
-    let mut paths: Vec<PathBuf> = entries.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>().map_err(failed)?;
-    paths.retain(|p| p.extension().is_some_and(|e| e == "safetensors"));
-    if paths.is_empty() {
-        return Err(Error::Missing(format!("in any .safetensors file in {}", dir.display())));
-    }
-    let open = |path: PathBuf| {
-        let file = std::fs::File::open(path)?;
-        // SAFETY: a checkpoint is not written to while a model is loaded from it, which is all the map is used for.
-        unsafe { Mmap::map(&file) }
-    };
-    paths.into_iter().map(open).collect::<Result<_, _>>().map_err(failed)
+        Kind::F16 => bytes.as_chunks().0.iter().map(|b| half(u16::from_le_bytes(*b))).collect(),
+    }))
 }
 
 impl Reference {
     pub fn load(dir: &Path, cfg: ModelConfig, blocks: usize, block_size: usize) -> Result<Self, Error> {
-        let maps = files(dir)?;
-        let w = Weights(maps.iter().map(|m| SafeTensors::deserialize(m)).collect::<Result<_, _>>()?);
+        let maps = weights::files(dir)?;
+        let w = Weights::read(&maps)?;
+        let get = |name: &str, n| numbers(&w, name, n)?.ok_or_else(|| Error::Missing(name.into()));
+        let matrix = |name: &str, rows: usize, cols: usize| -> Result<Matrix, Error> {
+            Ok(Matrix { data: get(&format!("{name}.weight"), rows * cols)?, cols })
+        };
         let (hidden, wide, dim) = (cfg.hidden_size, cfg.intermediate_size, cfg.head_dim);
         let layer = |i: usize| -> Result<Layer, Error> {
             let p = format!("model.layers.{i}");
             let linear = |name: &str, heads: usize| -> Result<Linear, Error> {
                 let name = format!("{p}.self_attn.{name}_proj");
-                let bias = w.find(&format!("{name}.bias"), heads * dim)?;
-                Ok(Linear { weight: w.matrix(&name, heads * dim, hidden)?, bias })
+                let bias = numbers(&w, &format!("{name}.bias"), heads * dim)?;
+                Ok(Linear { weight: matrix(&name, heads * dim, hidden)?, bias })
             };
-            let norm = |name: &str, n: usize| w.get(&format!("{p}.{name}norm.weight"), n);
+            let norm = |name: &str, n: usize| get(&format!("{p}.{name}norm.weight"), n);
             let cache = || vec![0.0; blocks * block_size * cfg.kv_heads * dim];
             Ok(Layer {
                 norms: [norm("input_layer", hidden)?, norm("post_attention_layer", hidden)?],
@@ -153,20 +131,21 @@ impl Reference {
                     Family::Qwen3 => Some([norm("self_attn.q_", dim)?, norm("self_attn.k_", dim)?]),
                     Family::Qwen2 | Family::Llama => None,
                 },
-                o: w.matrix(&format!("{p}.self_attn.o_proj"), hidden, cfg.heads * dim)?,
-                gate: w.matrix(&format!("{p}.mlp.gate_proj"), wide, hidden)?,
-                up: w.matrix(&format!("{p}.mlp.up_proj"), wide, hidden)?,
-                down: w.matrix(&format!("{p}.mlp.down_proj"), hidden, wide)?,
+                o: matrix(&format!("{p}.self_attn.o_proj"), hidden, cfg.heads * dim)?,
+                gate: matrix(&format!("{p}.mlp.gate_proj"), wide, hidden)?,
+                up: matrix(&format!("{p}.mlp.up_proj"), wide, hidden)?,
+                down: matrix(&format!("{p}.mlp.down_proj"), hidden, wide)?,
                 cache: [cache(), cache()],
             })
         };
         Ok(Self {
             block_size,
             frequencies: cfg.frequencies(),
-            embed: w.matrix("model.embed_tokens", cfg.vocab_size, hidden)?,
+            embed: matrix("model.embed_tokens", cfg.vocab_size, hidden)?,
             layers: (0..cfg.layers).map(layer).collect::<Result<_, _>>()?,
-            norm: w.get("model.norm.weight", hidden)?,
-            head: if cfg.tie_embeddings { None } else { Some(w.matrix("lm_head", cfg.vocab_size, hidden)?) },
+            norm: get("model.norm.weight", hidden)?,
+            scores: Vec::new(),
+            head: if cfg.tie_embeddings { None } else { Some(matrix("lm_head", cfg.vocab_size, hidden)?) },
             cfg,
         })
     }
@@ -217,11 +196,13 @@ impl Reference {
         x
     }
 
-    fn choose(&self, x: &[f64]) -> u32 {
+    fn choose(&mut self, x: &[f64]) -> u32 {
         let logits = self.head.as_ref().unwrap_or(&self.embed).times(&rms_norm(x, &self.norm, self.cfg.rms_eps));
         // The first of those that are equally likely.
         let best = logits.iter().enumerate().reduce(|a, b| if b.1 > a.1 { b } else { a });
-        best.map_or(0, |(i, _)| i as u32)
+        let best = best.map_or(0, |(i, _)| i as u32);
+        self.scores.push(logits);
+        best
     }
 }
 
@@ -230,6 +211,7 @@ impl Backend for Reference {
 
     fn start(&mut self, batch: &[Row], before: Option<&Vec<u32>>) -> Vec<u32> {
         let mut chosen = Vec::new();
+        self.scores.clear();
         for row in batch {
             let mut x = Vec::new();
             for (i, &token) in row.tokens.iter().enumerate() {

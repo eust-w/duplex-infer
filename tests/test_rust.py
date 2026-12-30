@@ -13,12 +13,15 @@ from test_engine import V, checkpoint
 from duplex_infer import Edit, Engine, EngineConfig, SamplingParams
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server")
-pytestmark = pytest.mark.skipif(not shutil.which("cargo"), reason="needs Rust")
+BUILT = os.environ.get("DUPLEX_INFER")  # the program, for machines with a GPU but without Rust
+pytestmark = pytest.mark.skipif(not BUILT and not shutil.which("cargo"), reason="needs Rust")
 COUNTS = ("steps", "decode_tokens", "prefill_tokens", "prefix_hit_tokens", "rewinds", "evictions", "preemptions")
 
 
 @pytest.fixture(scope="module")
 def program():
+    if BUILT:
+        return BUILT
     subprocess.run(["cargo", "build", "--release", "--quiet"], cwd=ROOT, check=True)
     return os.path.join(ROOT, "target", "release", "duplex-infer")
 
@@ -159,3 +162,73 @@ def test_says_what_it_cannot_do(program, tmp_path, change, message):
         (tmp_path / "config.json").write_text(json.dumps(json.load(f) | change))
     run = subprocess.run([program, "trace", str(tmp_path), '{"max_len": 200, "num_blocks": 20}'], input="", text=True, capture_output=True)
     assert run.returncode == 1 and message in run.stderr and "panicked" not in run.stderr
+
+
+# Head sizes, how many heads share keys, sizes that vectors do not divide, and all types that weights are released in.
+SHAPES = {"qwen2": ("qwen2", 384, 6, 1, 64, 700, torch.bfloat16, False), "qwen3": ("qwen3", 256, 4, 2, 128, 512, torch.float32, False),
+          "tied": ("llama", 320, 10, 10, 32, 800, torch.float16, True), "llama": ("llama", 512, 8, 4, 64, 800, torch.bfloat16, False)}
+
+
+def small(d, kind, hidden, heads, kv, dim, wide, dtype, tied, layers=3, vocab=1001):
+    torch.manual_seed(0)
+    with open(f"{d}/config.json", "w") as f:
+        json.dump({"model_type": kind, "vocab_size": vocab, "hidden_size": hidden, "intermediate_size": wide, "num_hidden_layers": layers, "num_attention_heads": heads,
+                   "num_key_value_heads": kv, "head_dim": dim, "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 8192, "tie_word_embeddings": tied}, f)
+
+    def matrix(rows, cols):
+        return (torch.randn(rows, cols) * cols ** -0.5 * 1.5).to(dtype)
+
+    def norm(n):
+        return (1 + 0.2 * torch.randn(n)).to(dtype)
+
+    w = {"model.embed_tokens.weight": torch.randn(vocab, hidden).to(dtype), "model.norm.weight": norm(hidden)}
+    if not tied:
+        w["lm_head.weight"] = matrix(vocab, hidden)
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        for name, n in (("q", heads), ("k", kv), ("v", kv)):
+            w[p + f"self_attn.{name}_proj.weight"] = matrix(n * dim, hidden)
+            if kind == "qwen2":
+                w[p + f"self_attn.{name}_proj.bias"] = (0.3 * torch.randn(n * dim)).to(dtype)
+            if kind == "qwen3" and name != "v":
+                w[p + f"self_attn.{name}_norm.weight"] = norm(dim)
+        w |= {p + "self_attn.o_proj.weight": matrix(hidden, heads * dim), p + "mlp.gate_proj.weight": matrix(wide, hidden), p + "mlp.up_proj.weight": matrix(wide, hidden),
+              p + "mlp.down_proj.weight": matrix(hidden, wide), p + "input_layernorm.weight": norm(hidden), p + "post_attention_layernorm.weight": norm(hidden)}
+    save_file(w, f"{d}/model.safetensors")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("shape", SHAPES)
+def test_a_gpu_computes_the_same(program, tmp_path, shape):
+    small(tmp_path, *SHAPES[shape])
+
+    def run(*args, **options):
+        r = subprocess.run([program, *args], text=True, capture_output=True, **options)
+        assert not r.returncode, r.stderr
+        return [json.loads(x) for x in r.stdout.splitlines()]
+
+    for tokens, longest in ((1200, 400), (1000, 2500)):
+        out, = run("check", str(tmp_path), str(tokens), str(longest))
+        print(shape, out)
+        assert out["error"] < 0.03 * out["spread"] and out["regret"] < 0.1 * out["spread"] and out["same"] >= 0.8 * out["choices"]
+
+    # The same happens to everyone, whatever is said. Scores that are almost equal may be in another order, and then the rest of an answer differs.
+    same = tokens = 0
+    for seed in range(12):
+        rng = random.Random(seed)
+        options = {"max_len": 200, "block_size": rng.choice((8, 16)), "num_blocks": rng.choice((24, 60, 200)), "prefill_budget": rng.choice((7, 32, 2048))}
+        commands = crowd(rng) if seed % 3 == 0 else conversation(rng, options["max_len"])
+        for c in commands:
+            if isinstance(c.get("generate"), dict):
+                c["generate"]["stop_ids"] = []
+        lines = "".join(json.dumps(c) + "\n" for c in commands)
+        a, b = (run(command, str(tmp_path), json.dumps(options), input=lines) for command in ("trace", "trace-gpu"))
+        for x, y in zip(a, b, strict=True):
+            for e, f in zip(x.get("events", ()), y.get("events", ()), strict=True):
+                e, f = e.pop("token"), f.pop("token")
+                assert (e is None) == (f is None)
+                tokens += e is not None
+                same += e is not None and e == f
+            assert x == y
+    print(shape, same, "of", tokens, "tokens the same")
+    assert same > 0.4 * tokens

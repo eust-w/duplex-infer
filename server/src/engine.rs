@@ -243,6 +243,10 @@ impl<B: Backend> Engine<B> {
         }
     }
 
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn pool(&self) -> &BlockPool {
         &self.pool
     }
