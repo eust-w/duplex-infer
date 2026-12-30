@@ -38,7 +38,7 @@ def main():
             e.step()
         ms = (sync() - t) / steps * 1000
         # Same step with the GPU work removed: what Python costs.
-        fwd, e._forward = e._forward, lambda b: torch.zeros(len(b), e.runner.model.cfg.vocab_size, device="cuda")
+        fwd, e._forward = e._forward, lambda b, *_: torch.zeros(len(b), e.runner.model.cfg.vocab_size, device="cuda")
         t = sync()
         for _ in range(20):
             e.step()
