@@ -6,6 +6,7 @@ use crate::backend::{Backend, Row, Token};
 use crate::config::{self, Family, ModelConfig};
 use crate::cuda::{self, Gpu, Kernel, Mark, Memory, Pinned, Recording, Rows};
 use crate::engine::Config;
+use crate::sampling::{Ask, Choice, Likely, score};
 use crate::weights::{self, Kind, Weights};
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +32,8 @@ const RECORDED: usize = 256;
 const RECORDINGS: usize = 64;
 /// Scores that a block looks at to choose a token.
 const SPAN: usize = 8192;
+/// Bytes that the kernels need to choose for one row: ``Work`` there.
+const WORK: usize = (4 << 16) + (4 << 11) + (2 << 16) + 512;
 /// Into how many blocks to cut the attention of a step, if it would be fewer. Several times what a large GPU has cores (108).
 const CUTS: usize = 128;
 
@@ -44,6 +47,14 @@ struct Kernels {
     gate: Kernel,
     pick: Kernel,
     choose: Kernel,
+    adjust: Kernel,
+    tally: Kernel,
+    draw: Kernel,
+    near: Kernel,
+    find: Kernel,
+    leading: Kernel,
+    weigh: Kernel,
+    recall: Kernel,
 }
 
 struct Layer {
@@ -63,6 +74,10 @@ struct Layer {
 struct Slot {
     words: Pinned<i32>,
     answers: Pinned<u64>,
+    /// How to choose: two of these for each row that leaves it to chance, then one for each score to change.
+    asks: Pinned<[u32; 4]>,
+    /// How likely tokens were, for those who want to know. See the kernel ``leading``.
+    told: Pinned<u64>,
     done: Mark,
 }
 
@@ -78,6 +93,11 @@ struct Scratch {
     part: Memory,
     scale: Memory,
     logits: Memory,
+    // These grow when there is a need, for which everybody has to wait: what was asked for, room to choose, and what is told with a copy of the scores it is about.
+    asks: Memory,
+    works: Memory,
+    told: Memory,
+    kept: Memory,
 }
 
 pub struct Cuda {
@@ -107,6 +127,8 @@ pub struct Cuda {
 pub struct Step {
     slot: usize,
     answers: usize,
+    /// Of which answers to tell how likely they were, along with so many others.
+    explained: Vec<(usize, usize)>,
 }
 
 /// Who computes which part of the attention of a step.
@@ -288,11 +310,66 @@ impl Cuda {
         ];
         let mut macros = numbers.map(|(name, n)| (name, n.to_string())).to_vec();
         macros.push(("EPS", format!("{:e}f", cfg.rms_eps)));
-        let names =
-            [c"take", c"begin", c"add_norm", c"place", c"attend_few", c"attend_many", c"merge", c"gate", c"pick", c"choose"];
+        let names = [
+            c"take",
+            c"begin",
+            c"add_norm",
+            c"place",
+            c"attend_few",
+            c"attend_many",
+            c"merge",
+            c"gate",
+            c"pick",
+            c"choose",
+            c"adjust",
+            c"tally",
+            c"draw",
+            c"near",
+            c"find",
+            c"leading",
+            c"weigh",
+            c"recall",
+        ];
         let compiled = gpu.compile(include_str!("kernels.cu"), &macros, names)?;
-        let [take, begin, add_norm, place, few, many, merge, gate, pick, choose] = compiled;
-        let kernels = Kernels { begin, add_norm, place, few, many, merge, gate, pick, choose };
+        let [
+            take,
+            begin,
+            add_norm,
+            place,
+            few,
+            many,
+            merge,
+            gate,
+            pick,
+            choose,
+            adjust,
+            tally,
+            draw,
+            near,
+            find,
+            leading,
+            weigh,
+            recall,
+        ] = compiled;
+        let kernels = Kernels {
+            begin,
+            add_norm,
+            place,
+            few,
+            many,
+            merge,
+            gate,
+            pick,
+            choose,
+            adjust,
+            tally,
+            draw,
+            near,
+            find,
+            leading,
+            weigh,
+            recall,
+        };
 
         let loader = Loader { gpu: gpu.clone(), source, take, piece: gpu.alloc(PIECE)? };
         let cache = engine.num_blocks as usize * engine.block_size * kv * dim * 2;
@@ -335,8 +412,15 @@ impl Cuda {
         let (rows, shared, parts) = (round(2 * engine.max_batch), cfg.heads / kv, Plan::most_parts(kv));
         let tiles = round((tokens * shared).div_ceil(FEW) + rows + parts);
         let words = tokens * 3 + rows * (5 + engine.max_len.div_ceil(engine.block_size)) + tiles * 9;
-        let slot =
-            |_| -> Result<Slot, Error> { Ok(Slot { words: gpu.pinned(words)?, answers: gpu.pinned(rows)?, done: gpu.mark()? }) };
+        let slot = |_| -> Result<Slot, Error> {
+            Ok(Slot {
+                words: gpu.pinned(words)?,
+                answers: gpu.pinned(rows)?,
+                asks: gpu.pinned(1 << 12)?,
+                told: gpu.pinned(0)?,
+                done: gpu.mark()?,
+            })
+        };
         let some = tokens.min(SLICE);
         let scratch = Scratch {
             x: gpu.alloc(tokens * hidden * 2)?,
@@ -349,7 +433,12 @@ impl Cuda {
             part: gpu.alloc(parts * kv * FEW * dim * 4)?,
             scale: gpu.alloc(parts * kv * FEW * 8)?,
             logits: gpu.alloc(rows * cfg.vocab_size.next_multiple_of(2) * 2)?,
+            asks: gpu.alloc(1 << 16)?,
+            works: gpu.alloc(engine.max_batch.next_power_of_two() * WORK)?,
+            told: gpu.alloc(0)?,
+            kept: gpu.alloc(0)?,
         };
+        scratch.works.write(&vec![0; scratch.works.size])?;
         let mut new = Self {
             block_size: engine.block_size,
             kernels,
@@ -377,7 +466,7 @@ impl Cuda {
         let most = engine.max_len.min(engine.num_blocks as usize * engine.block_size).min(engine.prefill_budget);
         for tokens in [1, 16, 64, 128, 256, 512, 1024, 2048, 4096].into_iter().filter(|n| *n <= most) {
             let blocks = (0..tokens.div_ceil(engine.block_size) as u32).collect();
-            let row = Row { tokens: vec![Token::Known(0); tokens], start: 0, blocks, answer: true };
+            let row = Row { tokens: vec![Token::Known(0); tokens], start: 0, blocks, answer: Some(Ask::default()) };
             let step = self.start(&[row], None);
             self.finish(step);
         }
@@ -448,6 +537,77 @@ impl Cuda {
         }
     }
 
+    /// Queues what some of the answers of a step want beyond the likeliest token. Returns those to explain later.
+    fn choose(&mut self, slot: usize, asks: &[&Ask]) -> Result<Vec<(usize, usize)>, Error> {
+        let (size, pitch) = (self.cfg.vocab_size, self.cfg.vocab_size.next_multiple_of(2));
+        let spans = pitch.div_ceil(SPAN);
+        let mut list = Vec::new();
+        for (row, c) in asks.iter().enumerate().filter_map(|(row, a)| Some((row, a.chance?))) {
+            let lot = c.lot.to_bits();
+            list.push([row as u32, c.top_k, c.temperature.to_bits(), c.top_p.to_bits()]);
+            list.push([c.min_p.to_bits(), 0, lot as u32, (lot >> 32) as u32]);
+        }
+        let chances = list.len() / 2;
+        let explained: Vec<_> = asks.iter().enumerate().filter_map(|(row, a)| Some((row, a.logprobs?))).collect();
+        list.extend(explained.iter().flat_map(|(row, _)| [[*row as u32, 0, 0, 0], [0; 4]]));
+        let before = list.len();
+        for (row, a) in asks.iter().enumerate() {
+            list.extend(a.changes.iter().map(|c| [row as u32, c.token, c.divide.to_bits(), c.less.to_bits()]));
+        }
+        let changes = list.len() - before;
+        let most = explained.iter().map(|e| e.1).max().unwrap_or(0);
+        let wide = 2 + spans * most;
+
+        let (gpu, k, s, slot) = (&self.gpu, &self.kernels, &mut self.scratch, &mut self.slots[slot]);
+        let grow = |memory: &mut Memory, size: usize, clear: bool| -> Result<(), Error> {
+            if memory.size < size {
+                *memory = gpu.alloc(size)?;
+                if clear {
+                    memory.write(&vec![0; size])?;
+                }
+            }
+            Ok(())
+        };
+        if slot.asks.len() < list.len() {
+            slot.asks = gpu.pinned(list.len().next_power_of_two())?;
+        }
+        if slot.told.len() < explained.len() * wide {
+            slot.told = gpu.pinned(explained.len().next_power_of_two() * wide)?;
+        }
+        grow(&mut s.asks, list.len().next_power_of_two() * 16, false)?;
+        grow(&mut s.works, chances.max(explained.len()).next_power_of_two() * WORK, true)?;
+        if !explained.is_empty() {
+            let rows = explained.len().next_power_of_two();
+            grow(&mut s.told, rows * wide * 8, false)?;
+            grow(&mut s.kept, rows * pitch * 2, false)?;
+        }
+        slot.asks[..list.len()].copy_from_slice(&list);
+        s.asks.write_later(&slot.asks, list.len());
+
+        let (logits, best, asked, works) = (s.logits.at, self.chosen.at, s.asks.at, s.works.at);
+        let (size, pitch, wide) = (size as u64, pitch as u64, wide as u64);
+        let (rows, all) = (asked + chances as u64 * 32, asked + before as u64 * 16);
+        if !explained.is_empty() {
+            let args = [logits, rows, s.kept.at, s.told.at, wide, most as u64, size, pitch];
+            gpu.launch(k.leading, (spans, explained.len()), 128, &args);
+            gpu.launch(k.tally, (spans, explained.len()), 128, &[logits, rows, works, size, pitch]);
+            gpu.launch(k.weigh, (explained.len(), 1), 128, &[works, s.told.at, wide]);
+        }
+        if changes > 0 {
+            gpu.launch(k.adjust, (changes.div_ceil(128), 1), 128, &[logits, all, best, changes as u64, size, pitch]);
+            gpu.launch(k.choose, (spans, asks.len()), 128, &[logits, best, size, pitch]);
+        }
+        gpu.launch(k.tally, (spans, chances), 128, &[logits, asked, works, size, pitch]);
+        gpu.launch(k.draw, (chances, 1), 128, &[asked, works]);
+        gpu.launch(k.near, (spans, chances), 128, &[logits, asked, works, size, pitch]);
+        gpu.launch(k.find, (spans, chances), 128, &[logits, asked, works, best, size, pitch]);
+        if !explained.is_empty() {
+            gpu.launch(k.recall, (explained.len(), 1), 1, &[s.kept.at, rows, best, s.told.at, wide, pitch]);
+            s.told.read_later(0, explained.len() * wide as usize, &slot.told, 0);
+        }
+        Ok(explained)
+    }
+
     /// Queues a step, as a recording if there were some of that size before.
     fn compute(&mut self, size: Size, at: &Lists) -> Result<(), Error> {
         if size.tokens > RECORDED {
@@ -514,6 +674,7 @@ impl Backend for Cuda {
         let mut plan = Plan::new(&spans, self.cfg.heads / self.cfg.kv_heads, self.cfg.kv_heads);
         let mut lists: [Vec<i32>; 6] = Default::default();
         let [tokens, pos, slots, picks, rows, blocks] = &mut lists;
+        let mut asks = Vec::new();
         for row in batch {
             rows.extend([tokens.len(), row.start, row.tokens.len(), blocks.len()].map(|n| n as i32));
             for (p, &token) in (row.start..).zip(&row.tokens) {
@@ -524,7 +685,8 @@ impl Backend for Cuda {
                 pos.push(p as i32);
                 slots.push(row.blocks[p / block] as i32 * block as i32 + (p % block) as i32);
             }
-            if row.answer {
+            if let Some(ask) = &row.answer {
+                asks.push(ask);
                 picks.push(tokens.len() as i32 - 1);
             }
             blocks.extend(row.blocks.iter().map(|b| *b as i32));
@@ -560,23 +722,38 @@ impl Backend for Cuda {
         let (many, few, merges) = (add(plan.many.as_flattened()), add(plan.few.as_flattened()), add(plan.merges.as_flattened()));
         let at = Lists { tokens, pos, slots, picks, rows, many, few, merges, blocks: add(&lists[5]) };
         self.lists.write_later(&self.slots[index].words, used);
-        if let Err(e) = self.compute(size, &at) {
-            panic!("the GPU failed: {e}");
-        }
+        let computed = self.compute(size, &at);
+        let explained = match computed
+            .and_then(|()| if asks.iter().all(|a| a.is_plain()) { Ok(Vec::new()) } else { self.choose(index, &asks) })
+        {
+            Ok(explained) => explained,
+            Err(e) => panic!("the GPU failed: {e}"),
+        };
         let slot = &self.slots[index];
         if answers > 0 {
-            self.chosen.read_later(&slot.answers, answers);
+            self.chosen.read_later(0, answers, &slot.answers, 0);
         }
         slot.done.set();
-        Step { slot: index, answers }
+        Step { slot: index, answers, explained }
     }
 
-    fn finish(&mut self, step: Step) -> Vec<u32> {
+    fn finish(&mut self, step: Step) -> Vec<Choice> {
         let slot = &self.slots[step.slot];
         if let Err(e) = slot.done.wait() {
             panic!("the GPU failed: {e}");
         }
-        slot.answers[..step.answers].iter().map(|t| !(*t as u32)).collect()
+        let mut choices: Vec<_> = slot.answers[..step.answers].iter().map(|t| Choice::from(!(*t as u32))).collect();
+        let most = step.explained.iter().map(|e| e.1).max().unwrap_or(0);
+        let wide = 2 + self.cfg.vocab_size.div_ceil(SPAN) * most;
+        for ((row, n), told) in step.explained.into_iter().zip(slot.told.chunks_exact(wide)) {
+            let [whole, chosen] = [told[0], told[1]].map(f64::from_bits);
+            let mut keys: Vec<u64> = told[2..].iter().copied().filter(|&k| k > 0).collect();
+            keys.sort_unstable_by(|a, b| b.cmp(a));
+            let log = |x: f64| (x - whole) as f32;
+            let top = keys.iter().take(n).map(|&k| (!(k as u32), log(score((k >> 32) as usize).into()))).collect();
+            choices[row].likely = Some(Likely { chosen: log(chosen), top });
+        }
+        choices
     }
 }
 

@@ -5,11 +5,13 @@
 //! mark towards the end of the log, whatever caused the gap: new speech, a correction, or memory taken away.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, Row, Token};
 use crate::kv::{BlockPool, Hash, chain_hash};
+use crate::sampling::{Ask, Chance, Change, Choice, Likely, State};
 
 /// Blocks to leave free for each answer under way.
 const GROW: usize = 4;
@@ -24,8 +26,8 @@ pub enum Error {
     NoMark(String),
     #[error("keep={keep} outside session log of length {len}")]
     OutsideLog { keep: i64, len: usize },
-    #[error("max_tokens has to be at least 1")]
-    NoTokens,
+    #[error("a sampling parameter is out of range")]
+    OutOfRange,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -61,6 +63,19 @@ impl Default for Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Params {
     pub max_tokens: usize,
+    /// 0: always the likeliest token. For this and what follows see [`crate::sampling::Chance`].
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    /// How much less likely the tokens of the input and the answer are to come again...
+    pub repetition_penalty: f32,
+    /// ...and those of the answer, once and for each time.
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub seed: Option<i64>,
+    /// How many of the likeliest tokens to report along with the one chosen.
+    pub logprobs: Option<usize>,
     pub stop_ids: Vec<u32>,
     pub ignore_eos: bool,
     /// Higher goes first, and may take the memory of lower ones.
@@ -69,7 +84,41 @@ pub struct Params {
 
 impl Default for Params {
     fn default() -> Self {
-        Self { max_tokens: 512, stop_ids: Vec::new(), ignore_eos: false, priority: 0 }
+        Self {
+            max_tokens: 512,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            seed: None,
+            logprobs: None,
+            stop_ids: Vec::new(),
+            ignore_eos: false,
+            priority: 0,
+        }
+    }
+}
+
+impl Params {
+    pub fn check(&self) -> Result<(), Error> {
+        let fine = self.max_tokens >= 1
+            && self.temperature >= 0.0
+            && self.top_p > 0.0
+            && self.top_p <= 1.0
+            && (0.0..=1.0).contains(&self.min_p)
+            && self.repetition_penalty > 0.0
+            && self.presence_penalty.is_finite()
+            && self.frequency_penalty.is_finite()
+            && self.logprobs.is_none_or(|n| n <= 20);
+        if fine { Ok(()) } else { Err(Error::OutOfRange) }
+    }
+
+    /// Whether what comes next depends on every token so far, not just on the scores.
+    fn looks_back(&self) -> bool {
+        self.repetition_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
     }
 }
 
@@ -108,19 +157,35 @@ pub struct Edit {
     pub tag: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
-    #[serde(rename = "stop")]
     Stop,
-    #[serde(rename = "length")]
     Length,
-    #[serde(rename = "overloaded")]
     Overloaded,
-    #[serde(rename = "error: context is full")]
     ContextFull,
+    /// An edit made no sense.
+    Refused,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+impl Finish {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Overloaded => "overloaded",
+            Self::ContextFull => "error: context is full",
+            Self::Refused => "error: bad command",
+        }
+    }
+}
+
+impl Serialize for Finish {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Event {
     pub sid: String,
     pub tag: Option<String>,
@@ -130,6 +195,9 @@ pub struct Event {
     pub finish: Option<Finish>,
     /// With the first token of an answer: how much of the input was known already.
     pub cached: Option<usize>,
+    /// How likely the token was, and the likeliest ones, as logarithms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub likely: Option<Likely>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -155,6 +223,7 @@ struct Session {
     marks: HashMap<String, usize>,
     /// What was asked for, while there is an answer under way.
     answer: Option<Params>,
+    chances: State,
     /// Of the last answer, also when that is over.
     tag: Option<String>,
     produced: usize,
@@ -206,6 +275,9 @@ struct Flight<S> {
     step: S,
     /// Who gets the tokens, with the epoch.
     owners: Vec<(Id, u64)>,
+    size: (u32, usize),
+    /// When it was the only one left to be computed, as far as is known.
+    began: Instant,
 }
 
 pub struct Engine<B: Backend> {
@@ -222,6 +294,12 @@ pub struct Engine<B: Backend> {
     wave: usize,
     /// ...and how many those many had left.
     crowd: usize,
+    /// How long steps of a size take...
+    spans: HashMap<(u32, usize), Duration>,
+    /// ...and how long to prepare one.
+    lead: Duration,
+    /// Which tokens a session has, one bit for each. Empty between uses.
+    seen: Vec<u64>,
     pub stats: Stats,
 }
 
@@ -239,6 +317,9 @@ impl<B: Backend> Engine<B> {
             events: Vec::new(),
             wave: 0,
             crowd: 0,
+            spans: HashMap::new(),
+            lead: Duration::ZERO,
+            seen: Vec::new(),
             stats: Stats::default(),
         }
     }
@@ -254,6 +335,11 @@ impl<B: Backend> Engine<B> {
     /// Of every session in the order they were opened: its name, how many of its tokens have keys, and how many it has.
     pub fn lengths(&self) -> impl Iterator<Item = (&str, usize, usize)> {
         self.sessions.values().map(|s| (s.sid.as_str(), s.kv_len, s.tokens.len()))
+    }
+
+    /// The tokens of a session.
+    pub fn log(&self, sid: &str) -> &[u32] {
+        self.ids.get(sid).map_or(&[], |id| &self.sessions[id].tokens)
     }
 
     pub fn has_work(&self) -> bool {
@@ -278,6 +364,7 @@ impl<B: Backend> Engine<B> {
                 chain: Vec::new(),
                 marks: HashMap::new(),
                 answer: None,
+                chances: State::new(None),
                 tag: None,
                 produced: 0,
                 last_used,
@@ -298,8 +385,8 @@ impl<B: Backend> Engine<B> {
     }
 
     pub fn edit(&mut self, sid: &str, e: Edit) -> Result<Vec<Event>, Error> {
-        if matches!(&e.generate, Generate::Start(p) if p.max_tokens == 0) {
-            return Err(Error::NoTokens);
+        if let Generate::Start(p) = &e.generate {
+            p.check()?;
         }
         let id = *self.ids.get(sid).ok_or_else(|| Error::NoSession(sid.into()))?;
         if self.sessions[&id].flying > 0 {
@@ -342,6 +429,7 @@ impl<B: Backend> Engine<B> {
             Generate::Stop => s.end(),
             Generate::Start(params) => {
                 s.tag.clone_from(&e.tag);
+                s.chances = State::new(params.seed);
                 s.answer = Some(params);
                 s.produced = 0;
             }
@@ -354,6 +442,7 @@ impl<B: Backend> Engine<B> {
                 end: base,
                 finish: Some(Finish::ContextFull),
                 cached: None,
+                likely: None,
             };
             self.truncate(id, base);
             self.session(id).end();
@@ -367,11 +456,32 @@ impl<B: Backend> Engine<B> {
     /// To prepare a step while another runs keeps the GPU busy. The price: that an answer is over is noticed one step
     /// late, and what was computed past its end is thrown away.
     pub fn step(&mut self) -> Vec<Event> {
+        if self.sessions.values().any(|s| s.flying > 0 && s.answer.as_ref().is_some_and(Params::looks_back)) {
+            self.land(); // the last token shapes the next choice
+        }
+        let start = Instant::now();
         let batch = self.schedule();
-        let next = (!batch.is_empty()).then(|| self.launch(&batch));
-        self.land();
+        let mut next = (!batch.is_empty()).then(|| self.launch(&batch));
+        if let Some(next) = &next {
+            let took = next.began - start;
+            self.lead = took.max((self.lead * 7 + took) / 8);
+        }
+        if self.flight.is_some() {
+            self.land();
+            if let Some(next) = &mut next {
+                next.began = Instant::now();
+            }
+        }
         self.flight = next;
         std::mem::take(&mut self.events)
+    }
+
+    /// How long until the next step has to be prepared to keep the GPU busy. Preparing it sooner gains nothing, and whoever
+    /// speaks in the meantime would miss it.
+    pub fn slack(&self) -> Duration {
+        let Some(flight) = &self.flight else { return Duration::ZERO };
+        let span = self.spans.get(&flight.size).copied().unwrap_or_default();
+        span.saturating_sub(self.lead * 3 / 2).saturating_sub(flight.began.elapsed())
     }
 
     /// Never the same twice, for nobody could make way among equals.
@@ -641,6 +751,7 @@ impl<B: Backend> Engine<B> {
             end: s.tokens.len(),
             finish: Some(Finish::Overloaded),
             cached: None,
+            likely: None,
         };
         s.end();
         self.drop_kv(id);
@@ -658,39 +769,89 @@ impl<B: Backend> Engine<B> {
                 let nth = self.flight.as_ref().and_then(|f| f.owners.iter().position(|(owner, _)| *owner == id));
                 tokens.push(Token::Coming(nth.expect("a token that is not in the log is under way")));
             }
-            let answer = s.answer.is_some() && n == s.pending();
-            if answer {
-                owners.push((id, s.epoch));
-            }
             let blocks = s.blocks[..end.div_ceil(self.cfg.block_size)].to_vec();
+            let answer = (s.answer.is_some() && n == s.pending()).then(|| self.ask(id));
+            if answer.is_some() {
+                owners.push((id, self.sessions[&id].epoch));
+            }
             rows.push(Row { tokens, start, blocks, answer });
         }
         let step = self.backend.start(&rows, self.flight.as_ref().map(|f| &f.step));
         for (&(id, n), row) in batch.iter().zip(&rows) {
             let s = self.session(id);
             s.kv_len += n;
-            s.flying += usize::from(row.answer);
+            s.flying += usize::from(row.answer.is_some());
             self.publish(id);
         }
         self.stats.steps += 1;
-        Flight { step, owners }
+        let tokens: usize = batch.iter().map(|(_, n)| n).sum();
+        let size = (batch.len().ilog2(), (tokens - batch.len()).div_ceil(64));
+        Flight { step, owners, size, began: Instant::now() }
+    }
+
+    /// How to choose the next token of an answer.
+    fn ask(&mut self, id: Id) -> Ask {
+        let Self { sessions, seen, .. } = self;
+        let Some(s) = sessions.get_mut(&id) else { return Ask::default() };
+        let Some(p) = &s.answer else { return Ask::default() };
+        let mut changes = Vec::new();
+        if p.looks_back() {
+            // Those of the input as well, each once.
+            let before = if p.repetition_penalty == 1.0 { &[] } else { &s.tokens[..] };
+            for &token in before.iter().chain(s.chances.counts.keys()) {
+                let (word, bit) = (token as usize / 64, 1 << (token % 64));
+                if word >= seen.len() {
+                    seen.resize(word + 1, 0);
+                }
+                if seen[word] & bit == 0 {
+                    seen[word] |= bit;
+                    changes.push(Change { token, divide: p.repetition_penalty, less: 0.0 });
+                }
+            }
+            for c in &mut changes {
+                seen[c.token as usize / 64] = 0;
+                if let Some(&n) = s.chances.counts.get(&c.token) {
+                    c.less = p.presence_penalty + p.frequency_penalty * n as f32;
+                }
+            }
+        }
+        let chance = (p.temperature > 0.0).then(|| Chance {
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k,
+            min_p: p.min_p,
+            lot: s.chances.uniform(s.flying),
+        });
+        Ask { chance, changes, logprobs: p.logprobs }
     }
 
     /// Waits for the step under way and adds its tokens to the logs.
     fn land(&mut self) {
-        let Some(Flight { step, owners }) = self.flight.take() else { return };
-        for ((id, epoch), token) in owners.into_iter().zip(self.backend.finish(step)) {
+        let Some(Flight { step, owners, size, began }) = self.flight.take() else { return };
+        let start = Instant::now();
+        let choices = self.backend.finish(step);
+        // To expect too long a step would leave the GPU idle, so what is expected falls at once and rises slowly. A step that was over
+        // before we looked was shorter than thought, by an unknown amount.
+        let (span, known) = (began.elapsed(), self.spans.get(&size).copied());
+        let expected = match known {
+            _ if start.elapsed() < Duration::from_micros(100) => known.unwrap_or_default().min(span) * 9 / 10,
+            Some(known) if span > known => (known * 7 + span) / 8,
+            _ => span,
+        };
+        self.spans.insert(size, expected);
+        for ((id, epoch), choice) in owners.into_iter().zip(choices) {
             if self.sessions.get(&id).is_some_and(|s| s.epoch == epoch && s.flying > 0) {
-                self.accept(id, token);
+                self.accept(id, choice);
             }
         }
     }
 
-    fn accept(&mut self, id: Id, token: u32) {
+    fn accept(&mut self, id: Id, Choice { token, likely }: Choice) {
         let max_len = self.cfg.max_len;
         let s = self.session(id);
         s.tokens.push(token);
         s.flying -= 1;
+        s.chances.accept(token);
         s.produced += 1;
         self.publish(id);
         let s = self.session(id);
@@ -709,6 +870,7 @@ impl<B: Backend> Engine<B> {
             end: s.tokens.len(),
             finish,
             cached: (s.produced == 1).then_some(s.cached),
+            likely,
         };
         if finish.is_some() {
             s.end();

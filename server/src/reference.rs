@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::backend::{Backend, Row, Token};
 use crate::config::{Error, Family, ModelConfig};
+use crate::sampling::{self, Ask, Choice};
 use crate::weights::{self, Kind, Weights};
 
 /// Rows of numbers.
@@ -196,20 +197,24 @@ impl Reference {
         x
     }
 
-    fn choose(&mut self, x: &[f64]) -> u32 {
+    fn choose(&mut self, x: &[f64], ask: &Ask) -> Choice {
         let logits = self.head.as_ref().unwrap_or(&self.embed).times(&rms_norm(x, &self.norm, self.cfg.rms_eps));
-        // The first of those that are equally likely.
-        let best = logits.iter().enumerate().reduce(|a, b| if b.1 > a.1 { b } else { a });
-        let best = best.map_or(0, |(i, _)| i as u32);
+        let choice = if ask.is_plain() {
+            // The first of those that are equally likely.
+            let best = logits.iter().enumerate().reduce(|a, b| if b.1 > a.1 { b } else { a });
+            best.map_or(0, |(i, _)| i as u32).into()
+        } else {
+            sampling::choose(&logits.iter().map(|x| *x as f32).collect::<Vec<_>>(), ask)
+        };
         self.scores.push(logits);
-        best
+        choice
     }
 }
 
 impl Backend for Reference {
-    type Step = Vec<u32>;
+    type Step = Vec<Choice>;
 
-    fn start(&mut self, batch: &[Row], before: Option<&Vec<u32>>) -> Vec<u32> {
+    fn start(&mut self, batch: &[Row], before: Option<&Vec<Choice>>) -> Vec<Choice> {
         let mut chosen = Vec::new();
         self.scores.clear();
         for row in batch {
@@ -217,18 +222,18 @@ impl Backend for Reference {
             for (i, &token) in row.tokens.iter().enumerate() {
                 let token = match token {
                     Token::Known(t) => t,
-                    Token::Coming(nth) => before.expect("only a step under way has tokens to come")[nth],
+                    Token::Coming(nth) => before.expect("only a step under way has tokens to come")[nth].token,
                 };
                 x = self.token(token, row.start + i, &row.blocks);
             }
-            if row.answer {
-                chosen.push(self.choose(&x));
+            if let Some(ask) = &row.answer {
+                chosen.push(self.choose(&x, ask));
             }
         }
         chosen
     }
 
-    fn finish(&mut self, step: Vec<u32>) -> Vec<u32> {
+    fn finish(&mut self, step: Vec<Choice>) -> Vec<Choice> {
         step
     }
 }

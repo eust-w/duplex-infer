@@ -13,13 +13,13 @@ fn say(engine: &mut Engine<Cuda>, sid: &str, append: Vec<u32>, generate: Generat
     engine.edit(sid, Edit { append, generate, ..Edit::default() }).expect("the session is open");
 }
 
-fn run(engine: &mut Engine<Cuda>, people: usize, context: usize, steps: usize) -> Result<(), Error> {
+fn run(engine: &mut Engine<Cuda>, people: usize, context: usize, steps: usize, how: &Params) -> Result<(), Error> {
     let old: Vec<String> = engine.lengths().map(|(sid, ..)| sid.into()).collect();
     old.iter().for_each(|sid| engine.close(sid));
     for i in 0..people {
         engine.open(&i.to_string()).expect("no session is open");
         let words = (0..context).map(|j| ((i * 7919 + j * 31 + context) % 90000) as u32).collect();
-        say(engine, &i.to_string(), words, Generate::Start(Params { max_tokens: 10_000, ..Params::default() }));
+        say(engine, &i.to_string(), words, Generate::Start(Params { max_tokens: 10_000, ..how.clone() }));
     }
     engine.backend().synchronize()?;
     let start = Instant::now();
@@ -57,10 +57,23 @@ pub fn all(dir: &Path) -> Result<(), Error> {
     println!("RESULT loaded in {:.1} s", start.elapsed().as_secs_f64());
     let mut engine = Engine::new(cfg, backend);
     for (people, context) in [(1, 512), (16, 512), (64, 512), (64, 2048)] {
-        run(&mut engine, people, context, 60)?;
+        run(&mut engine, people, context, 60, &Params::default())?;
+    }
+    let chance = Params { temperature: 0.6, top_p: 0.95, ..Params::default() };
+    let ways = [
+        ("by chance", chance.clone()),
+        ("by chance, top_k", Params { top_k: 50, ..chance.clone() }),
+        ("by chance, penalties", Params { repetition_penalty: 1.1, ..chance.clone() }),
+        ("by chance, logprobs", Params { logprobs: Some(5), ..chance }),
+    ];
+    for (name, how) in ways {
+        for people in [1, 64] {
+            println!("RESULT {name}:");
+            run(&mut engine, people, 512, 60, &how)?;
+        }
     }
     // Answering while others talk: 32 who are answered, plus new words every step.
-    run(&mut engine, 32, 512, 1)?;
+    run(&mut engine, 32, 512, 1, &Params::default())?;
     for i in 0..64 {
         engine.open(&format!("talk{i}")).expect("no such session is open");
     }

@@ -364,12 +364,13 @@ impl Memory {
         self.gpu.note("cuMemcpyHtoDAsync", code);
     }
 
-    /// Queues a copy of the first ``n`` values, to be read when the queue is past it.
-    pub fn read_later<T>(&self, to: &Pinned<T>, n: usize) {
-        let size = n * size_of::<T>();
-        assert!(n <= to.len && size <= self.size, "{size} bytes from {}", self.size);
+    /// Queues a copy of the ``n`` values from ``first`` on to the place ``at``, to be read when the queue is past it.
+    pub fn read_later<T>(&self, first: usize, n: usize, to: &Pinned<T>, at: usize) {
+        let (from, size) = (first * size_of::<T>(), n * size_of::<T>());
+        assert!(at + n <= to.len && from + size <= self.size, "{size} bytes at {from} from {}", self.size);
         // SAFETY: both ranges are valid for that many bytes.
-        let code = unsafe { (self.gpu.0.driver.download_later)(to.at.cast(), self.at, size, self.gpu.0.stream) };
+        let code =
+            unsafe { (self.gpu.0.driver.download_later)(to.at.add(at).cast(), self.at + from as u64, size, self.gpu.0.stream) };
         self.gpu.note("cuMemcpyDtoHAsync", code);
     }
 }

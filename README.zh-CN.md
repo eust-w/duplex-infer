@@ -20,6 +20,9 @@ DuplexInfer：面向全双工模型的推理框架，旨在让模型在同一会
 
 端侧版：[edge/](edge) 是用 Rust 写的独立引擎，编译成一个文件就能在手机和开发板上全双工对话，不需要 Python 和显卡，见 [docs/edge.md](docs/edge.md)。
 
+不依赖 Python 的服务器版：[server/](server) 正用 Rust 重写整个服务器，完成后取代现在的版本。目前能在一张 NVIDIA 显卡上运行 Qwen2、Qwen2.5、Qwen3 和 Llama，
+有 `/v1/duplex` 和兼容 OpenAI 的补全接口，进度见 [移植说明](server/PORTING.md)。
+
 ## 运行
 
 需要 Python 3.10 以上，在 Mac 上，或装有 NVIDIA 显卡和 C++ 编译器（`apt install g++`）的 Linux 上：
